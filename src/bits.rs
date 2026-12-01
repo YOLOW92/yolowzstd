@@ -1,64 +1,107 @@
-//! 位读取器：正向（FSE 表头）和反向（块内数据，从末尾哨兵位往前读）。
+//! 位读取器：寄存器缓冲正向读取器（FSE 表头）与无界检反向位流游标（块内数据，从末尾哨兵位往前读）。
+use core::marker::PhantomData;
+
 use crate::{Error, Result};
 
-/// 取 `data` 里从第 `start` 位起的 `n` 位（n ≤ 32），越界处补 0。位序：每字节低位在先。
-#[inline(always)]
-fn get_bits(data: &[u8], start: usize, n: u32) -> u64 {
-    let byte = start >> 3;
-    let v = if let Some(s) = data.get(byte..byte + 8) {
-        u64::from_le_bytes(s.try_into().unwrap())
-    } else {
-        let mut acc = 0u64;
-        for (i, &b) in data.get(byte..).unwrap_or(&[]).iter().take(8).enumerate() {
-            acc |= (b as u64) << (8 * i);
-        }
-        acc
-    };
-    (v >> (start & 7)) & 1u64.wrapping_shl(n).wrapping_sub(1)
-}
-
+/// 64 位寄存器缓冲正向位读取器：消除逐符号 8 字节重装载与切片越界检查。
 pub(crate) struct FwdBits<'a> {
-    data: &'a [u8],
+    ptr: *const u8,
+    end: *const u8,
+    total_len: usize,
     pos: usize,
+    buf: u64,
+    have: u32,
+    _marker: PhantomData<&'a [u8]>,
 }
 
 impl<'a> FwdBits<'a> {
+    #[inline(always)]
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        let ptr = data.as_ptr();
+        // SAFETY: `end` 为 `data` 尾指针。
+        let end = unsafe { ptr.add(data.len()) };
+        Self {
+            ptr,
+            end,
+            total_len: data.len(),
+            pos: 0,
+            buf: 0,
+            have: 0,
+            _marker: PhantomData,
+        }
     }
-    pub fn peek(&self, n: u32) -> u32 {
-        get_bits(self.data, self.pos, n) as u32
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        // 不变量：`self.buf` 中所有 `>= self.have` 的高位恒为 0。
+        if self.have <= 32 {
+            let rem = self.end as usize - self.ptr as usize;
+            if rem >= 4 {
+                // SAFETY: `rem >= 4`，4 字节非对齐读取合法；`u32 as u64` 高 32 位恒为 0，不污染 `>= have + 32`。
+                let w = unsafe { (self.ptr as *const u32).read_unaligned().to_le() as u64 };
+                self.buf |= w << self.have;
+                // SAFETY: `rem >= 4`。
+                self.ptr = unsafe { self.ptr.add(4) };
+                self.have += 32;
+            } else if rem > 0 {
+                // SAFETY: 循环保证 `self.ptr < self.end`。
+                unsafe {
+                    while self.have <= 56 && self.ptr < self.end {
+                        self.buf |= (*self.ptr as u64) << self.have;
+                        self.ptr = self.ptr.add(1);
+                        self.have += 8;
+                    }
+                }
+            }
+        }
     }
+
+    #[inline(always)]
+    pub fn peek(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 32);
+        self.refill();
+        (self.buf & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline(always)]
     pub fn skip(&mut self, n: u32) {
+        debug_assert!(n <= 32);
         self.pos += n as usize;
+        self.buf >>= n;
+        self.have = self.have.saturating_sub(n);
     }
+
+    #[inline(always)]
     pub fn read(&mut self, n: u32) -> u32 {
         let v = self.peek(n);
         self.skip(n);
         v
     }
+
     /// 已消耗的字节数（向上取整）；读过头则报错。
+    #[inline(always)]
     pub fn bytes_used(&self) -> Result<usize> {
         let b = self.pos.div_ceil(8);
-        if b > self.data.len() {
+        if b > self.total_len {
             return Err(Error::Corrupt("fse header truncated"));
         }
         Ok(b)
     }
 }
 
-/// 反向位读取器:从末尾哨兵位往前读,64 位缓冲高位对齐,读空后补 0 并记为越界。
+/// 反向位读取器：从末尾哨兵位往前读，64 位缓冲高位对齐，读空后补 0 并记为越界。
 pub(crate) struct RevBits<'a> {
     data: &'a [u8],
-    /// 还没装进缓冲的字节数(data[..idx])。
+    /// 还没装进缓冲的字节数(`data[..idx]`)。
     idx: usize,
     buf: u64,
     have: u32,
-    /// 剩余有效位数;读过头会变负。
+    /// 剩余有效位数；读过头会变负。
     rem: i64,
 }
 
 impl<'a> RevBits<'a> {
+    #[inline(always)]
     pub fn new(data: &'a [u8]) -> Result<Self> {
         let last = *data.last().ok_or(Error::Corrupt("empty bitstream"))?;
         if last == 0 {
@@ -75,32 +118,43 @@ impl<'a> RevBits<'a> {
             rem: have as i64 + 8 * idx as i64,
         })
     }
+
     #[inline(always)]
     fn refill(&mut self) {
         if self.have < 32 {
             if self.idx >= 4 {
-                let b = &self.data[self.idx - 4..self.idx];
-                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                // SAFETY: `self.idx <= self.data.len()` 且 `self.idx >= 4`。
+                let w = unsafe {
+                    (self.data.as_ptr().add(self.idx - 4) as *const u32)
+                        .read_unaligned()
+                        .to_le()
+                };
                 self.buf |= (w as u64) << (32 - self.have);
                 self.have += 32;
                 self.idx -= 4;
             } else {
                 while self.have <= 56 && self.idx > 0 {
                     self.idx -= 1;
-                    self.buf |= (self.data[self.idx] as u64) << (56 - self.have);
+                    // SAFETY: `self.idx < self.data.len()`。
+                    let b = unsafe { *self.data.get_unchecked(self.idx) };
+                    self.buf |= (b as u64) << (56 - self.have);
                     self.have += 8;
                 }
             }
         }
     }
-    /// 读 `n` 位(n ≤ 32);越过开头的部分补 0 并让 `overflow()` 为真。
-    /// 补到至少 56 位(数据够时)。
+
+    /// 补到至少 56 位（数据够时）。
     #[inline(always)]
     pub fn refill_wide(&mut self) {
         if self.have < 56 {
             if self.idx >= 8 {
-                let b = &self.data[self.idx - 8..self.idx];
-                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                // SAFETY: `self.idx <= self.data.len()` 且 `self.idx >= 8`。
+                let w = unsafe {
+                    (self.data.as_ptr().add(self.idx - 8) as *const u64)
+                        .read_unaligned()
+                        .to_le()
+                };
                 let k = (63 - self.have) >> 3; // 1..=7 字节
                 self.buf |= (w >> (64 - 8 * k)) << (64 - self.have - 8 * k);
                 self.have += 8 * k;
@@ -108,19 +162,23 @@ impl<'a> RevBits<'a> {
             } else {
                 while self.have <= 56 && self.idx > 0 {
                     self.idx -= 1;
-                    self.buf |= (self.data[self.idx] as u64) << (56 - self.have);
+                    // SAFETY: `self.idx < self.data.len()`。
+                    let b = unsafe { *self.data.get_unchecked(self.idx) };
+                    self.buf |= (b as u64) << (56 - self.have);
                     self.have += 8;
                 }
             }
         }
     }
-    /// 一次读 `n` 位(n ≤ 56),先读到的在高位。调用方保证刚 `refill_wide` 过。
+
+    /// 一次读 `n` 位(n ≤ 56)，先读到的在高位。调用方保证刚 `refill_wide` 过。
     #[inline(always)]
     pub fn read_wide(&mut self, n: u32) -> u64 {
         let v = (self.buf >> 8) >> (56 - n);
         self.skip(n);
         v
     }
+
     #[inline(always)]
     pub fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
@@ -130,6 +188,7 @@ impl<'a> RevBits<'a> {
         self.skip(n);
         v
     }
+
     #[inline(always)]
     pub fn peek(&mut self, n: u32) -> u32 {
         if n == 0 {
@@ -138,15 +197,20 @@ impl<'a> RevBits<'a> {
         self.refill();
         (self.buf >> (64 - n)) as u32
     }
+
     #[inline(always)]
     pub fn skip(&mut self, n: u32) {
         self.buf <<= n;
         self.have = self.have.saturating_sub(n);
         self.rem -= n as i64;
     }
+
+    #[inline(always)]
     pub fn overflow(&self) -> bool {
         self.rem < 0
     }
+
+    #[inline(always)]
     pub fn remaining(&self) -> i64 {
         self.rem
     }
@@ -181,11 +245,17 @@ impl RevCursor {
         }
     }
 
-    /// 要求 `self.cur >= 8`：返回高位对齐的 64 位窗，至少前 57 位有效。
+    /// 要求 `8 <= self.cur <= data.len()`：返回高位对齐的 64 位窗，至少前 57 位有效。
     #[inline(always)]
     pub fn load_msb(self, data: &[u8]) -> u64 {
-        let b: [u8; 8] = data[self.cur - 8..self.cur].try_into().unwrap();
-        u64::from_le_bytes(b) << self.bit_off
+        debug_assert!(self.cur >= 8 && self.cur <= data.len());
+        // SAFETY: 调试断言与调用方不变量保证 `8 <= self.cur <= data.len()`。
+        let w = unsafe {
+            (data.as_ptr().add(self.cur - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+        };
+        w << self.bit_off
     }
 
     /// 要求 `self.cur >= 8` 且 `bits <= 56`：推进 `bits` 位，保证不越界。

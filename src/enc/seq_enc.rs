@@ -1,8 +1,9 @@
-//! 序列码编码、L1 驻留无分支 FSE 编码表、8.8 定点交叉熵表选择与逆向位流写入。
+//! 序列码编码、L1 驻留无分支 FSE 编码表、8.8 定点交叉熵表选择与零拷贝直写 `out` 的 BMI2 逆向位流写入。
 use crate::dec::{LL_BASE, LL_DEFAULT, ML_BASE, ML_DEFAULT, OF_DEFAULT};
 use crate::entropy::{log2_fp8, normalize_into, opt_fse_al, write_dist_into};
 #[cfg(test)]
 use crate::fse;
+use crate::hw;
 
 /// 无自有缓冲的流式位累加器，直接写入调用方 `&mut Vec<u8>`。
 pub(crate) struct BitAcc {
@@ -46,48 +47,55 @@ impl BitAcc {
     }
 }
 
-/// 小值（< N）直接查表得到码；用 `bases` 里的基值反推。
-const fn small_codes<const N: usize, const M: usize>(
+/// 打包小值码表：`(code << 16) | (bits << 8) | extra`，单次访存同时获取 `(code, bits, extra)`。
+const fn pack_small_codes<const N: usize, const M: usize>(
     bases: &[(u32, u32); M],
     delta: u32,
-) -> [u8; N] {
-    let mut t = [0u8; N];
-    let mut v = 0;
-    let mut c = 0;
+) -> [u32; N] {
+    let mut t = [0u32; N];
+    let mut v = 0usize;
+    let mut c = 0usize;
     while v < N {
         while c + 1 < M && (bases[c + 1].0 as usize) <= v + delta as usize {
             c += 1;
         }
-        t[v] = c as u8;
+        let (base, bits) = bases[c];
+        let extra = (v as u32 + delta) - base;
+        t[v] = ((c as u32) << 16) | (bits << 8) | extra;
         v += 1;
     }
     t
 }
 
-static LL_TAB: [u8; 64] = small_codes(&LL_BASE, 0);
-static ML_TAB: [u8; 128] = small_codes(&ML_BASE, 3);
+static LL_PACKED: [u32; 64] = pack_small_codes(&LL_BASE, 0);
+static ML_PACKED: [u32; 128] = pack_small_codes(&ML_BASE, 3);
 
 #[inline(always)]
 pub(crate) fn ll_code(v: u32) -> (u32, u32, u32) {
-    let c = if v < 64 {
-        LL_TAB[v as usize] as u32
+    if v < 64 {
+        // SAFETY: `v < 64`。
+        let p = unsafe { *LL_PACKED.get_unchecked(v as usize) };
+        (p >> 16, (p >> 8) & 0xFF, p & 0xFF)
     } else {
-        19 + (31 - v.leading_zeros())
-    };
-    let (base, bits) = LL_BASE[c as usize];
-    (c, bits, v - base)
+        let c = 19 + (31 - v.leading_zeros());
+        // SAFETY: `v <= u32::MAX` 时 `c <= 50` 裁剪至 `<= 35`（Zstd 块最大 128 KiB -> `c <= 35`）。
+        let (base, bits) = LL_BASE[c as usize];
+        (c, bits, v - base)
+    }
 }
 
 #[inline(always)]
 pub(crate) fn ml_code(v: u32) -> (u32, u32, u32) {
     let m = v - 3;
-    let c = if m < 128 {
-        ML_TAB[m as usize] as u32
+    if m < 128 {
+        // SAFETY: `m < 128`。
+        let p = unsafe { *ML_PACKED.get_unchecked(m as usize) };
+        (p >> 16, (p >> 8) & 0xFF, p & 0xFF)
     } else {
-        36 + (31 - m.leading_zeros())
-    };
-    let (base, bits) = ML_BASE[c as usize];
-    (c, bits, v - base)
+        let c = 36 + (31 - m.leading_zeros());
+        let (base, bits) = ML_BASE[c as usize];
+        (c, bits, v - base)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +192,10 @@ impl SymTable {
         let mut pos = 0usize;
         for (s, &p) in probs.iter().enumerate() {
             for _ in 0..p.max(0) {
-                syms[pos] = s as u8;
+                // SAFETY: `pos <= mask < size_usize <= 512`。
+                unsafe {
+                    *syms.get_unchecked_mut(pos) = s as u8;
+                }
                 pos = (pos + step) & mask;
                 while pos >= high {
                     pos = (pos + step) & mask;
@@ -199,7 +210,10 @@ impl SymTable {
             let s = sym as usize;
             let slot = cursor[s] as usize;
             cursor[s] += 1;
-            self.state_table[slot & 511] = (idx + size_usize) as u16;
+            // SAFETY: `slot & 511 < 512`。
+            unsafe {
+                *self.state_table.get_unchecked_mut(slot & 511) = (idx + size_usize) as u16;
+            }
         }
         self.al = al;
         self.size = size;
@@ -220,22 +234,29 @@ impl SymTable {
 
     #[inline(always)]
     fn init_state(&self, sym: u32) -> u32 {
-        self.state_table[(self.cumul[(sym as usize) & 63] as usize) & 511] as u32
+        // SAFETY: `sym & 63 < 64` 且 `cumul[s] & 511 < 512`。
+        unsafe {
+            let slot = (*self.cumul.get_unchecked((sym as usize) & 63) as usize) & 511;
+            *self.state_table.get_unchecked(slot) as u32
+        }
     }
 
     #[inline(always)]
-    fn step_state(&self, sym: u32, state: &mut u32) -> (u32, u32) {
+    fn step_state_scalar(&self, sym: u32, state: &mut u32) -> (u32, u32) {
         const MASK32: [u32; 16] = [
             0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383, 32767,
         ];
         let s = (sym as usize) & 63;
         let x = *state;
-        let nb = (x + self.delta_nb[s]) >> 16;
-        let bits = x & MASK32[(nb as usize) & 15];
-        let x_occ = x >> nb;
-        let next_idx = ((x_occ as i32 + self.sym_off[s] as i32) as usize) & 511;
-        *state = self.state_table[next_idx] as u32;
-        (nb, bits)
+        // SAFETY: `s < 64`, `nb & 15 < 16`, `next_idx < 512`。
+        unsafe {
+            let nb = (x + *self.delta_nb.get_unchecked(s)) >> 16;
+            let bits = x & *MASK32.get_unchecked((nb as usize) & 15);
+            let x_occ = x >> nb;
+            let next_idx = ((x_occ as i32 + *self.sym_off.get_unchecked(s) as i32) as usize) & 511;
+            *state = *self.state_table.get_unchecked(next_idx) as u32;
+            (nb, bits)
+        }
     }
 }
 
@@ -284,7 +305,6 @@ pub(super) struct SeqScratch {
     prev_is_predef: [bool; 3],
     pub desc: Vec<u8>,
     encoded: Vec<SeqBits>,
-    seq_buf: Vec<u8>,
 }
 
 impl SeqScratch {
@@ -295,7 +315,6 @@ impl SeqScratch {
             prev_is_predef: [false; 3],
             desc: Vec::with_capacity(256),
             encoded: Vec::with_capacity(4096),
-            seq_buf: vec![0u8; 64 * 1024],
         }
     }
 
@@ -311,8 +330,6 @@ impl SeqScratch {
         self.desc.shrink_to_fit();
         self.encoded.clear();
         self.encoded.shrink_to_fit();
-        self.seq_buf.clear();
-        self.seq_buf.shrink_to_fit();
     }
 }
 
@@ -369,8 +386,8 @@ fn select_component(
         return ModeSel::Cur;
     }
 
-    // 2) 极短序列直接用预定义表（0 字节表头 + 零信息熵扫描）
-    if !required && total_seqs < 24 {
+    // 2) 短序列直接用预定义表（0 字节表头 + 零信息熵扫描，大幅降低 1K/4K 短包固定延迟）
+    if !required && total_seqs < 48 {
         return ModeSel::Predef;
     }
 
@@ -391,7 +408,7 @@ fn select_component(
         }
         // Custom 表头估算：约 (active_cnt * (al + 2) + 32) 比特；L1 快速档放宽复用阈值免频繁建表
         let extra_margin = if fast_mode {
-            (total_seqs as u64) << 5
+            (total_seqs as u64) << 6
         } else {
             0
         };
@@ -444,9 +461,8 @@ fn select_component(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_long_seq(
-    buf: &mut [u8],
-    wp: &mut usize,
+unsafe fn flush_long_seq_ptr(
+    wp: &mut *mut u8,
     acc: &mut u64,
     nbits: &mut u32,
     fse: u64,
@@ -456,11 +472,14 @@ fn flush_long_seq(
 ) {
     macro_rules! flush_one {
         () => {{
-            buf[*wp..*wp + 8].copy_from_slice(&acc.to_le_bytes());
-            let bytes = ((*nbits >> 3) & 7) as usize;
-            *wp += bytes;
-            *acc >>= bytes << 3;
-            *nbits &= 7;
+            // SAFETY: 调用方保证输出指针有充足预留容量（`n * 12 + 48`）。
+            unsafe {
+                (*wp as *mut u64).write_unaligned(acc.to_le());
+                let bytes = ((*nbits >> 3) & 7) as usize;
+                *wp = wp.add(bytes);
+                *acc >>= bytes << 3;
+                *nbits &= 7;
+            }
         }};
     }
     *acc |= fse << *nbits;
@@ -478,6 +497,213 @@ fn flush_long_seq(
         *nbits += eb - 32;
         flush_one!();
     }
+}
+
+/// x86-64 BMI2 逆向序列位流直写内核（零中间 `seq_buf`、`_bzhi_u32` + `shlx`/`shrx` 无界检）。
+///
+/// # Safety
+/// - 需在支持 `bmi1 + bmi2` 的 x86-64 CPU 上调用；
+/// - `out_ptr` 指向至少 `encoded.len() * 12 + 48` 字节的可写缓冲；`!encoded.is_empty()`。
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1,bmi2")]
+unsafe fn emit_seqs_bmi2(
+    encoded: &[SeqBits],
+    tl: &SymTable,
+    to: &SymTable,
+    tm: &SymTable,
+    out_ptr: *mut u8,
+) -> usize {
+    use core::arch::x86_64::_bzhi_u32;
+
+    let n = encoded.len();
+    let mut wp = out_ptr;
+    let mut acc = 0u64;
+    let mut nbits = 0u32;
+
+    macro_rules! flush64 {
+        () => {{
+            (wp as *mut u64).write_unaligned(acc.to_le());
+            let bytes = ((nbits >> 3) & 7) as usize;
+            wp = wp.add(bytes);
+            acc >>= (bytes << 3) & 63;
+            nbits &= 7;
+        }};
+    }
+
+    // SAFETY: `n >= 1`，`out_ptr` 至少预留 `n * 12 + 48` 字节，表索引均经位掩码收敛至表容量内。
+    unsafe {
+        let last = *encoded.get_unchecked(n - 1);
+        let mut stl = tl.init_state(last.lc as u32);
+        let mut sto = to.init_state(last.oc as u32);
+        let mut stm = tm.init_state(last.mc as u32);
+
+        let leb = last.eb as u32;
+        if leb <= 56 {
+            acc |= last.extra << (nbits & 63);
+            nbits += leb;
+            flush64!();
+        } else {
+            acc |= (last.extra & 0xFFFF_FFFF) << (nbits & 63);
+            nbits += 32;
+            flush64!();
+            acc |= (last.extra >> 32) << (nbits & 63);
+            nbits += leb - 32;
+            flush64!();
+        }
+
+        let to_dnb = to.delta_nb.as_ptr();
+        let to_off = to.sym_off.as_ptr();
+        let to_st = to.state_table.as_ptr();
+        let tm_dnb = tm.delta_nb.as_ptr();
+        let tm_off = tm.sym_off.as_ptr();
+        let tm_st = tm.state_table.as_ptr();
+        let tl_dnb = tl.delta_nb.as_ptr();
+        let tl_off = tl.sym_off.as_ptr();
+        let tl_st = tl.state_table.as_ptr();
+
+        let mut idx = n - 1;
+        let enc_ptr = encoded.as_ptr();
+        while idx > 0 {
+            idx -= 1;
+            let sb = *enc_ptr.add(idx);
+
+            let so = (sb.oc as usize) & 63;
+            let xo = sto;
+            let n1 = (xo + *to_dnb.add(so)) >> 16;
+            let v1 = _bzhi_u32(xo, n1);
+            let idx_o = (((xo >> (n1 & 31)) as i32 + *to_off.add(so) as i32) as usize) & 511;
+            sto = *to_st.add(idx_o) as u32;
+
+            let sm = (sb.mc as usize) & 63;
+            let xm = stm;
+            let n2 = (xm + *tm_dnb.add(sm)) >> 16;
+            let v2 = _bzhi_u32(xm, n2);
+            let idx_m = (((xm >> (n2 & 31)) as i32 + *tm_off.add(sm) as i32) as usize) & 511;
+            stm = *tm_st.add(idx_m) as u32;
+
+            let sl = (sb.lc as usize) & 63;
+            let xl = stl;
+            let n3 = (xl + *tl_dnb.add(sl)) >> 16;
+            let v3 = _bzhi_u32(xl, n3);
+            let idx_l = (((xl >> (n3 & 31)) as i32 + *tl_off.add(sl) as i32) as usize) & 511;
+            stl = *tl_st.add(idx_l) as u32;
+
+            let fse = (v1 | (v2 << (n1 & 31)) | (v3 << ((n1 + n2) & 31))) as u64;
+            let fse_nb = n1 + n2 + n3;
+            let eb = sb.eb as u32;
+            if fse_nb + eb <= 56 {
+                acc |= (fse | (sb.extra << (fse_nb & 63))) << (nbits & 63);
+                nbits += fse_nb + eb;
+                flush64!();
+            } else {
+                flush_long_seq_ptr(&mut wp, &mut acc, &mut nbits, fse, fse_nb, sb.extra, eb);
+            }
+        }
+
+        let final_bits =
+            (stm - tm.size) | ((sto - to.size) << tm.al) | ((stl - tl.size) << (tm.al + to.al));
+        let final_nb = tm.al + to.al + tl.al;
+        acc |= (final_bits as u64) << (nbits & 63);
+        nbits += final_nb;
+        flush64!();
+        acc |= 1u64 << (nbits & 63);
+        nbits += 1;
+        while nbits > 0 {
+            *wp = acc as u8;
+            wp = wp.add(1);
+            acc >>= 8;
+            nbits = nbits.saturating_sub(8);
+        }
+    }
+    wp as usize - out_ptr as usize
+}
+
+/// 标量逆向序列位流直写内核（无 BMI2 架构回退）。
+///
+/// # Safety
+/// `out_ptr` 指向至少 `encoded.len() * 12 + 48` 字节的可写缓冲；`!encoded.is_empty()`。
+unsafe fn emit_seqs_scalar(
+    encoded: &[SeqBits],
+    tl: &SymTable,
+    to: &SymTable,
+    tm: &SymTable,
+    out_ptr: *mut u8,
+) -> usize {
+    let n = encoded.len();
+    let mut wp = out_ptr;
+    let mut acc = 0u64;
+    let mut nbits = 0u32;
+
+    macro_rules! flush64 {
+        () => {{
+            // SAFETY: 调用方保证预留 `n * 12 + 48` 字节。
+            unsafe {
+                (wp as *mut u64).write_unaligned(acc.to_le());
+                let bytes = ((nbits >> 3) & 7) as usize;
+                wp = wp.add(bytes);
+                acc >>= bytes << 3;
+                nbits &= 7;
+            }
+        }};
+    }
+
+    let last = encoded[n - 1];
+    let mut stl = tl.init_state(last.lc as u32);
+    let mut sto = to.init_state(last.oc as u32);
+    let mut stm = tm.init_state(last.mc as u32);
+
+    let leb = last.eb as u32;
+    if leb <= 56 {
+        acc |= last.extra << nbits;
+        nbits += leb;
+        flush64!();
+    } else {
+        acc |= (last.extra & 0xFFFF_FFFF) << nbits;
+        nbits += 32;
+        flush64!();
+        acc |= (last.extra >> 32) << nbits;
+        nbits += leb - 32;
+        flush64!();
+    }
+
+    for &sb in encoded[..n - 1].iter().rev() {
+        let (n1, v1) = to.step_state_scalar(sb.oc as u32, &mut sto);
+        let (n2, v2) = tm.step_state_scalar(sb.mc as u32, &mut stm);
+        let (n3, v3) = tl.step_state_scalar(sb.lc as u32, &mut stl);
+
+        let fse = (v1 | (v2 << n1) | (v3 << (n1 + n2))) as u64;
+        let fse_nb = n1 + n2 + n3;
+        let eb = sb.eb as u32;
+        if fse_nb + eb <= 56 {
+            acc |= (fse | (sb.extra << fse_nb)) << nbits;
+            nbits += fse_nb + eb;
+            flush64!();
+        } else {
+            // SAFETY: 同上。
+            unsafe {
+                flush_long_seq_ptr(&mut wp, &mut acc, &mut nbits, fse, fse_nb, sb.extra, eb);
+            }
+        }
+    }
+
+    let final_bits =
+        (stm - tm.size) | ((sto - to.size) << tm.al) | ((stl - tl.size) << (tm.al + to.al));
+    let final_nb = tm.al + to.al + tl.al;
+    acc |= (final_bits as u64) << nbits;
+    nbits += final_nb;
+    flush64!();
+    acc |= 1u64 << nbits;
+    nbits += 1;
+    // SAFETY: 同上。
+    unsafe {
+        while nbits > 0 {
+            *wp = acc as u8;
+            wp = wp.add(1);
+            acc >>= 8;
+            nbits = nbits.saturating_sub(8);
+        }
+    }
+    wp as usize - out_ptr as usize
 }
 
 #[inline(never)]
@@ -526,30 +752,35 @@ pub(super) fn write_seqs_into(
     let mut co = [0u32; 32];
     let mut cm = [0u32; 64];
     let n = seqs.len();
-    if sc.encoded.len() < n {
-        sc.encoded.resize(n, SeqBits::default());
+    if sc.encoded.capacity() < n {
+        sc.encoded.reserve(n - sc.encoded.len());
     }
-    for (dst, s) in sc.encoded[..n].iter_mut().zip(seqs) {
-        let (lc, lb, lv) = ll_code(s.ll);
-        let (mc, mb, mv) = ml_code(s.ml);
-        let ofv = if s.rep_code != 0 {
-            s.rep_code as u32
-        } else {
-            s.off + 3
-        };
-        let oc = 31 - ofv.leading_zeros();
-        let ov = ofv & OC_MASK[(oc as usize) & 31];
-        cl[(lc as usize) & 63] += 1;
-        co[(oc as usize) & 31] += 1;
-        cm[(mc as usize) & 63] += 1;
-        let extra = (lv as u64) | ((mv as u64) << lb) | ((ov as u64) << (lb + mb));
-        *dst = SeqBits {
-            extra,
-            lc: lc as u8,
-            oc: oc as u8,
-            mc: mc as u8,
-            eb: (lb + mb + oc) as u8,
-        };
+    // SAFETY: `sc.encoded` 容量 >= `n`，循环写满 `0..n` 全部元素后再 `set_len(n)`。
+    unsafe {
+        let dst0 = sc.encoded.as_mut_ptr();
+        for (i, s) in seqs.iter().enumerate() {
+            let (lc, lb, lv) = ll_code(s.ll);
+            let (mc, mb, mv) = ml_code(s.ml);
+            let ofv = if s.rep_code != 0 {
+                s.rep_code as u32
+            } else {
+                s.off + 3
+            };
+            let oc = 31 - ofv.leading_zeros();
+            let ov = ofv & *OC_MASK.get_unchecked((oc as usize) & 31);
+            *cl.get_unchecked_mut((lc as usize) & 63) += 1;
+            *co.get_unchecked_mut((oc as usize) & 31) += 1;
+            *cm.get_unchecked_mut((mc as usize) & 63) += 1;
+            let extra = (lv as u64) | ((mv as u64) << lb) | ((ov as u64) << (lb + mb));
+            dst0.add(i).write(SeqBits {
+                extra,
+                lc: lc as u8,
+                oc: oc as u8,
+                mc: mc as u8,
+                eb: (lb + mb + oc) as u8,
+            });
+        }
+        sc.encoded.set_len(n);
     }
 
     let mut modes = 0u8;
@@ -629,80 +860,27 @@ pub(super) fn write_seqs_into(
     out.extend_from_slice(&sc.desc);
 
     let need = n * 12 + 48;
-    if sc.seq_buf.len() < need {
-        sc.seq_buf.resize(need, 0);
-    }
-    let buf = &mut sc.seq_buf[..need];
-    let mut wp = 0usize;
-    let mut acc = 0u64;
-    let mut nbits = 0u32;
-
-    macro_rules! flush64 {
-        () => {{
-            buf[wp..wp + 8].copy_from_slice(&acc.to_le_bytes());
-            let bytes = ((nbits >> 3) & 7) as usize;
-            wp += bytes;
-            acc >>= bytes << 3;
-            nbits &= 7;
-        }};
-    }
-
-    let last = sc.encoded[n - 1];
-    let mut stl = tl.init_state(last.lc as u32);
-    let mut sto = to.init_state(last.oc as u32);
-    let mut stm = tm.init_state(last.mc as u32);
-
-    let leb = last.eb as u32;
-    if leb <= 56 {
-        acc |= last.extra << nbits;
-        nbits += leb;
-        flush64!();
-    } else {
-        acc |= (last.extra & 0xFFFF_FFFF) << nbits;
-        nbits += 32;
-        flush64!();
-        acc |= (last.extra >> 32) << nbits;
-        nbits += leb - 32;
-        flush64!();
-    }
-
-    for &sb in sc.encoded[..n - 1].iter().rev() {
-        if wp + 32 > buf.len() {
-            break;
-        }
-        let (n1, v1) = to.step_state(sb.oc as u32, &mut sto);
-        let (n2, v2) = tm.step_state(sb.mc as u32, &mut stm);
-        let (n3, v3) = tl.step_state(sb.lc as u32, &mut stl);
-
-        let fse = (v1 | (v2 << n1) | (v3 << (n1 + n2))) as u64;
-        let fse_nb = n1 + n2 + n3;
-        let eb = sb.eb as u32;
-        if fse_nb + eb <= 56 {
-            acc |= (fse | (sb.extra << fse_nb)) << nbits;
-            nbits += fse_nb + eb;
-            flush64!();
+    let base_len = out.len();
+    out.reserve(need);
+    // SAFETY: `out` 在 `base_len` 后至少有 `need` 字节可写；`emit_seqs_*` 返回实际写入字节数 `written <= need`。
+    let written = unsafe {
+        let dst = out.as_mut_ptr().add(base_len);
+        #[cfg(target_arch = "x86_64")]
+        if hw::has_bmi2() {
+            emit_seqs_bmi2(&sc.encoded[..n], tl, to, tm, dst)
         } else {
-            flush_long_seq(
-                buf, &mut wp, &mut acc, &mut nbits, fse, fse_nb, sb.extra, eb,
-            );
+            emit_seqs_scalar(&sc.encoded[..n], tl, to, tm, dst)
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            emit_seqs_scalar(&sc.encoded[..n], tl, to, tm, dst)
+        }
+    };
+    debug_assert!(written <= need);
+    // SAFETY: `[base_len .. base_len + written)` 已由 `emit_seqs_*` 完整写入初始化。
+    unsafe {
+        out.set_len(base_len + written);
     }
-
-    let final_bits =
-        (stm - tm.size) | ((sto - to.size) << tm.al) | ((stl - tl.size) << (tm.al + to.al));
-    let final_nb = tm.al + to.al + tl.al;
-    acc |= (final_bits as u64) << nbits;
-    nbits += final_nb;
-    flush64!();
-    acc |= 1u64 << nbits;
-    nbits += 1;
-    while nbits > 0 {
-        buf[wp] = acc as u8;
-        wp += 1;
-        acc >>= 8;
-        nbits = nbits.saturating_sub(8);
-    }
-    out.extend_from_slice(&buf[..wp]);
 }
 
 #[inline]

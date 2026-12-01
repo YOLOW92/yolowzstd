@@ -113,19 +113,21 @@ pub(crate) const OF_DEFAULT: [i16; 29] = [
     1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
 ];
 
-/// 序列码展开后的解码格（8 字节对齐，x86-64 可零移位直读字段）：状态转移（base、nb）加上额外位数和基值。
+/// 序列码展开后的解码格（8 字节对齐，`meta = base | (nb << 16) | (eb << 24)` 支持 SWAR 单加求 `tn`/`te`）。
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub(super) struct SCell {
-    pub base: u16,
-    pub nb: u8,
-    pub eb: u8,
+    pub meta: u32,
     pub val: u32,
 }
 
 impl SCell {
     #[inline(always)]
     pub(super) const fn pack(val: u32, base: u16, nb: u8, eb: u8) -> Self {
-        Self { base, nb, eb, val }
+        Self {
+            meta: (base as u32) | ((nb as u32) << 16) | ((eb as u32) << 24),
+            val,
+        }
     }
 
     #[inline(always)]
@@ -135,17 +137,17 @@ impl SCell {
 
     #[inline(always)]
     pub(super) const fn base(self) -> usize {
-        self.base as usize
+        (self.meta & 0xFFFF) as usize
     }
 
     #[inline(always)]
     pub(super) const fn nb(self) -> u32 {
-        self.nb as u32
+        (self.meta >> 16) & 0xFF
     }
 
     #[inline(always)]
     pub(super) const fn eb(self) -> u32 {
-        self.eb as u32
+        self.meta >> 24
     }
 }
 
@@ -218,6 +220,9 @@ fn expand_cells(src: &[fse::Cell], kind: Kind, dst: &mut [SCell]) {
 
 fn build_seq_cells_into(probs: &[i16], al: u32, kind: Kind, out: &mut [SCell]) -> Result<()> {
     let size = 1usize << al;
+    if size > out.len() {
+        return Err(Error::Corrupt("fse table too large"));
+    }
     let cells = &mut out[..size];
     let mut syms = [0u8; 512];
     let mut high = size;
@@ -225,10 +230,16 @@ fn build_seq_cells_into(probs: &[i16], al: u32, kind: Kind, out: &mut [SCell]) -
     for (s, &p) in probs.iter().enumerate() {
         if p == -1 {
             high -= 1;
-            syms[high] = s as u8;
-            next[s] = 1;
+            // SAFETY: `high < size <= 512` 且 `s < probs.len() <= 64`。
+            unsafe {
+                *syms.get_unchecked_mut(high) = s as u8;
+                *next.get_unchecked_mut(s) = 1;
+            }
         } else {
-            next[s] = p.max(0) as u32;
+            // SAFETY: `s < probs.len() <= 64`。
+            unsafe {
+                *next.get_unchecked_mut(s) = p.max(0) as u32;
+            }
         }
     }
     let step = (size >> 1) + (size >> 3) + 3;
@@ -236,7 +247,10 @@ fn build_seq_cells_into(probs: &[i16], al: u32, kind: Kind, out: &mut [SCell]) -
     let mut pos = 0usize;
     for (s, &p) in probs.iter().enumerate() {
         for _ in 0..p.max(0) {
-            syms[pos] = s as u8;
+            // SAFETY: `pos <= mask < size <= 512`。
+            unsafe {
+                *syms.get_unchecked_mut(pos) = s as u8;
+            }
             pos = (pos + step) & mask;
             while pos >= high {
                 pos = (pos + step) & mask;
@@ -248,8 +262,11 @@ fn build_seq_cells_into(probs: &[i16], al: u32, kind: Kind, out: &mut [SCell]) -
     }
     for (d, &sym_u8) in cells.iter_mut().zip(&syms[..size]) {
         let sym = sym_u8 as usize;
-        let x = next[sym];
-        next[sym] = x + 1;
+        // SAFETY: `sym < probs.len() <= 64`。
+        let x = unsafe { *next.get_unchecked(sym) };
+        unsafe {
+            *next.get_unchecked_mut(sym) = x + 1;
+        }
         let nb = al - (31 - x.leading_zeros());
         let base = ((x << nb) - size as u32) as u16;
         let (val, eb) = match kind {

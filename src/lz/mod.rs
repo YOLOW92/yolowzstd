@@ -65,8 +65,51 @@ impl Position for usize {
 }
 
 #[inline(always)]
+pub(crate) unsafe fn rd_ptr(base: *const u8, p: usize) -> u64 {
+    // SAFETY: 调用方保证 `p + 8 <= len`。
+    u64::from_le(unsafe { (base.add(p) as *const u64).read_unaligned() })
+}
+
+#[inline(always)]
+pub(crate) unsafe fn rd4_ptr(base: *const u8, p: usize) -> u32 {
+    // SAFETY: 调用方保证 `p + 4 <= len`。
+    u32::from_le(unsafe { (base.add(p) as *const u32).read_unaligned() })
+}
+
+/// 零检查安全字面量拷贝：当源端可用余量 `src_avail >= 16` 且 `ll <= 16` 时以单条 16B SIMD 写入替代 `memcpy`，
+/// 绝不越界读取源缓冲（兼容 `PROT_NONE` 护卫页）。调用方须确保 `dst` 至少预留 `ll.max(16)` 字节且不与 `src` 重叠。
+#[inline(always)]
+pub(crate) unsafe fn copy_lits_fast(
+    src: *const u8,
+    dst: *mut u8,
+    ll: usize,
+    src_avail: usize,
+) -> *mut u8 {
+    if ll == 0 {
+        return dst;
+    }
+    // SAFETY: `src[..ll]`、`dst[..ll]` 均有效且不重叠；wildcopy 仅在 `src_avail >= 16/8` 且目标预留余量充足时发生。
+    unsafe {
+        if ll <= 16 && src_avail >= 16 {
+            std::ptr::copy_nonoverlapping(src, dst, 16);
+        } else if ll <= 8 && src_avail >= 8 {
+            std::ptr::copy_nonoverlapping(src, dst, 8);
+        } else {
+            std::ptr::copy_nonoverlapping(src, dst, ll);
+        }
+        dst.add(ll)
+    }
+}
+
+#[inline(always)]
 pub(crate) fn rd(d: &[u8], p: usize) -> u64 {
-    u64::from_le_bytes(d[p..p + 8].try_into().expect("8 字节"))
+    debug_assert!(p + 8 <= d.len());
+    if p + 8 <= d.len() {
+        // SAFETY: 上行已验证 `p + 8 <= d.len()`。
+        unsafe { rd_ptr(d.as_ptr(), p) }
+    } else {
+        u64::from_le_bytes(d[p..p + 8].try_into().expect("8 字节"))
+    }
 }
 
 #[inline(always)]
@@ -86,27 +129,13 @@ pub(crate) fn h_4(v4: u32, bits: u32) -> usize {
 
 #[inline(always)]
 pub(crate) fn rd4(d: &[u8], p: usize) -> u32 {
-    u32::from_le_bytes(d[p..p + 4].try_into().expect("4 字节"))
-}
-
-#[inline(never)]
-fn mlen_tail(d: &[u8], a: usize, b: usize, end: usize) -> usize {
-    if a >= b || end > d.len() {
-        return 0;
+    debug_assert!(p + 4 <= d.len());
+    if p + 4 <= d.len() {
+        // SAFETY: 上行已验证 `p + 4 <= d.len()`。
+        unsafe { rd4_ptr(d.as_ptr(), p) }
+    } else {
+        u32::from_le_bytes(d[p..p + 4].try_into().expect("4 字节"))
     }
-    let d = &d[..end];
-    let mut l = 0;
-    while b + l + 8 <= end {
-        let x = rd(d, a + l) ^ rd(d, b + l);
-        if x != 0 {
-            return l + (x.trailing_zeros() >> 3) as usize;
-        }
-        l += 8;
-    }
-    while b + l < end && d[a + l] == d[b + l] {
-        l += 1;
-    }
-    l
 }
 
 #[inline(always)]
@@ -114,31 +143,26 @@ pub(crate) fn mlen(d: &[u8], a: usize, b: usize, end: usize) -> usize {
     if a >= b || end > d.len() {
         return 0;
     }
-    if b + 8 <= end {
-        let x = rd(d, a) ^ rd(d, b);
-        if x != 0 {
-            return (x.trailing_zeros() >> 3) as usize;
-        }
-        return 8 + mlen_tail(d, a + 8, b + 8, end);
-    }
-    let d = &d[..end];
-    let mut l = 0;
-    while b + l < end && d[a + l] == d[b + l] {
-        l += 1;
-    }
-    l
+    // SAFETY: `a < b <= end <= d.len()`。
+    unsafe { crate::hw::mlen_ptr(d.as_ptr(), a, b, end) }
 }
 
 #[inline(always)]
-pub(crate) fn match_first(d: &[u8], a: usize, b: usize, end: usize, first: u64) -> usize {
-    if a >= b || end > d.len() || b + 8 > end {
-        return 0;
-    }
-    let x = rd(d, a) ^ first;
-    if x == 0 {
-        8 + mlen(d, a + 8, b + 8, end)
-    } else {
-        (x.trailing_zeros() / 8) as usize
+pub(crate) unsafe fn match_first_ptr(
+    base: *const u8,
+    a: usize,
+    b: usize,
+    end: usize,
+    first: u64,
+) -> usize {
+    // SAFETY: 调用方保证 `a < b` 且 `b + 8 <= end <= len`。
+    unsafe {
+        let x = rd_ptr(base, a) ^ first;
+        if x == 0 {
+            8 + crate::hw::mlen_ptr(base, a + 8, b + 8, end)
+        } else {
+            (x.trailing_zeros() >> 3) as usize
+        }
     }
 }
 

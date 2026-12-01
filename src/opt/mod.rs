@@ -1,15 +1,17 @@
 //! 熵引导最优解析器（Entropy-Guided Optimal Parser，L16..=L22）：
-//! 结合精确 BT4 后缀树（`bt`）、1/8 bit Q3 在线熵模型（`stats`）与 L2 驻留片段 DP（帕累托支配单次弛豫）。
+//! 结合精确 BT4 后缀树（`bt`，带 BST 节点软预取）、1/8 bit Q3 在线熵模型（`stats`）与
+//! L1d 驻留 SoA 片段 DP（`dp_cost` 仅 18 KiB 锁定于 L1d，帕累托支配单次弛豫减少 8× 缓存写流量）。
 mod bt;
 mod stats;
 
 use crate::enc::Seq;
-use crate::lz::{apply_rep, mlen, rd4};
+use crate::hw::mlen_ptr;
+use crate::lz::{apply_rep, copy_lits_fast, rd4_ptr};
 
 use bt::OptBt;
 use stats::{MAX_SUFFICIENT, OptStats};
 
-/// L2 缓存驻留的片段 DP 窗口长度（4096 + 512 节点 × 28 B ≈ 126 KiB < 256 KiB L2）。
+/// 片段 DP 窗口长度：`dp_cost` 仅 `(4096 + 514) × 4 B ≈ 18.4 KiB < 32 KiB L1d`。
 const OPT_CHUNK: usize = 4096;
 const DP_CAP: usize = OPT_CHUNK + MAX_SUFFICIENT + 2;
 
@@ -95,9 +97,9 @@ impl OptCfg {
     }
 }
 
+/// SoA 冷元数据槽：仅在 `sc < dp_cost[dst]` 真正变优时写入，松弛扫描热路径不触碰该数组。
 #[derive(Clone, Copy)]
-struct OptNode {
-    cost: u32,
+struct OptMeta {
     off: u32,
     rep: [u32; 3],
     prev: u16,
@@ -105,9 +107,8 @@ struct OptNode {
     litlen: u16,
 }
 
-impl OptNode {
-    const INF: Self = Self {
-        cost: u32::MAX,
+impl OptMeta {
+    const INIT: Self = Self {
         off: 0,
         rep: [1, 4, 8],
         prev: 0,
@@ -118,7 +119,8 @@ impl OptNode {
 
 pub(crate) struct OptParser {
     bt: OptBt,
-    dp: Vec<OptNode>,
+    dp_cost: Vec<u32>,
+    dp_meta: Vec<OptMeta>,
     back_ops: Vec<(u16, u32)>,
     stats: OptStats,
 }
@@ -127,7 +129,8 @@ impl OptParser {
     pub fn new() -> Self {
         Self {
             bt: OptBt::new(),
-            dp: vec![OptNode::INF; DP_CAP],
+            dp_cost: vec![u32::MAX; DP_CAP],
+            dp_meta: vec![OptMeta::INIT; DP_CAP],
             back_ops: Vec::with_capacity(512),
             stats: OptStats::new(),
         }
@@ -139,8 +142,8 @@ impl OptParser {
     }
 
     #[inline(always)]
-    fn probe_reps3(
-        d: &[u8],
+    unsafe fn probe_reps3_ptr(
+        d_ptr: *const u8,
         pos: usize,
         end: usize,
         has_ll: bool,
@@ -158,39 +161,45 @@ impl OptParser {
         };
         let mut n = 0usize;
         let mut max_ml = 0usize;
-        if pos + 4 <= end {
-            let v4 = rd4(d, pos);
-            let v3 = v4 & 0x00FF_FFFF;
-            for &(ro, rcode) in &list {
-                let ro_u = ro as usize;
-                if ro_u >= 1 && ro_u <= pos && ro_u <= win {
-                    let c = pos - ro_u;
-                    let cv4 = rd4(d, c);
-                    if cv4 == v4 {
-                        let ml = 4 + mlen(d, c + 4, pos + 4, end);
-                        out[n] = (ml, ro, rcode);
-                        n += 1;
-                        if ml > max_ml {
-                            max_ml = ml;
-                        }
-                    } else if (cv4 & 0x00FF_FFFF) == v3 {
-                        out[n] = (3, ro, rcode);
-                        n += 1;
-                        if 3 > max_ml {
-                            max_ml = 3;
+        // SAFETY: `pos + 3 <= end <= d.len()`；`ro_u >= 1 && ro_u <= pos` 保证 `c + 3 <= end`。
+        unsafe {
+            if pos + 4 <= end {
+                let v4 = rd4_ptr(d_ptr, pos);
+                let v3 = v4 & 0x00FF_FFFF;
+                for &(ro, rcode) in &list {
+                    let ro_u = ro as usize;
+                    if ro_u >= 1 && ro_u <= pos && ro_u <= win {
+                        let c = pos - ro_u;
+                        let cv4 = rd4_ptr(d_ptr, c);
+                        if cv4 == v4 {
+                            let ml = 4 + mlen_ptr(d_ptr, c + 4, pos + 4, end);
+                            *out.get_unchecked_mut(n) = (ml, ro, rcode);
+                            n += 1;
+                            if ml > max_ml {
+                                max_ml = ml;
+                            }
+                        } else if (cv4 & 0x00FF_FFFF) == v3 {
+                            *out.get_unchecked_mut(n) = (3, ro, rcode);
+                            n += 1;
+                            if 3 > max_ml {
+                                max_ml = 3;
+                            }
                         }
                     }
                 }
-            }
-        } else {
-            for &(ro, rcode) in &list {
-                let ro_u = ro as usize;
-                if ro_u >= 1 && ro_u <= pos && ro_u <= win {
-                    let c = pos - ro_u;
-                    if d[c] == d[pos] && d[c + 1] == d[pos + 1] && d[c + 2] == d[pos + 2] {
-                        out[n] = (3, ro, rcode);
-                        n += 1;
-                        max_ml = 3;
+            } else {
+                for &(ro, rcode) in &list {
+                    let ro_u = ro as usize;
+                    if ro_u >= 1 && ro_u <= pos && ro_u <= win {
+                        let c = pos - ro_u;
+                        if *d_ptr.add(c) == *d_ptr.add(pos)
+                            && *d_ptr.add(c + 1) == *d_ptr.add(pos + 1)
+                            && *d_ptr.add(c + 2) == *d_ptr.add(pos + 2)
+                        {
+                            *out.get_unchecked_mut(n) = (3, ro, rcode);
+                            n += 1;
+                            max_ml = 3;
+                        }
                     }
                 }
             }
@@ -198,7 +207,7 @@ impl OptParser {
         (n, max_ml)
     }
 
-    /// 对单个块 `[start, end)` 运行 L2 驻留片段式熵最优 DP 解析。
+    /// 对单个块 `[start, end)` 运行 L1d 驻留 SoA 片段式熵最优 DP 解析。
     #[inline(never)]
     pub fn parse(
         &mut self,
@@ -212,12 +221,27 @@ impl OptParser {
         if end > d.len() || end.saturating_sub(start) < 3 {
             return start;
         }
+        let span = end - start;
+        lits.reserve(span + 32);
+        seqs.reserve(span / 3 + 16);
+
         self.stats.begin_block(&d[start..end]);
+        let d_ptr = d.as_ptr();
         let win = self.bt.win_mask.min(cfg.window_limit);
-        let mut dp_buf = std::mem::take(&mut self.dp);
-        if dp_buf.len() < DP_CAP {
-            dp_buf.resize(DP_CAP, OptNode::INF);
+        let mut dp_cost = std::mem::take(&mut self.dp_cost);
+        let mut dp_meta = std::mem::take(&mut self.dp_meta);
+        if dp_cost.len() < DP_CAP {
+            dp_cost.resize(DP_CAP, u32::MAX);
         }
+        if dp_meta.len() < DP_CAP {
+            dp_meta.resize(DP_CAP, OptMeta::INIT);
+        }
+        let cost_ptr = dp_cost.as_mut_ptr();
+        let meta_ptr = dp_meta.as_mut_ptr();
+        let lits_base = lits.as_mut_ptr();
+        let seqs_base = seqs.as_mut_ptr();
+        let mut lit_wp = unsafe { lits_base.add(lits.len()) };
+        let mut seq_wp = unsafe { seqs_base.add(seqs.len()) };
 
         let mut cands = [(0usize, 0usize); 32];
         let mut rep_cands = [(0usize, 0u32, 0u8); 3];
@@ -227,8 +251,10 @@ impl OptParser {
         while cur + 3 <= end {
             let cur_rep32 = [rep[0] as u32, rep[1] as u32, rep[2] as u32];
             let has_ll0 = cur > anchor;
-            let (nrep0, rep_max0) =
-                Self::probe_reps3(d, cur, end, has_ll0, win, cur_rep32, &mut rep_cands);
+            // SAFETY: `cur + 3 <= end <= d.len()`。
+            let (nrep0, rep_max0) = unsafe {
+                Self::probe_reps3_ptr(d_ptr, cur, end, has_ll0, win, cur_rep32, &mut rep_cands)
+            };
             let mut nc0 = 0usize;
             let mut bst_max0 = 0usize;
             if cur >= self.bt.next_insert {
@@ -263,16 +289,21 @@ impl OptParser {
                 let ll = cur - anchor;
                 if ll > 0 {
                     let ls = &d[anchor..cur];
-                    lits.extend_from_slice(ls);
+                    // SAFETY: `lits` 已预留整块容量 + 32 字节。
+                    lit_wp = unsafe { copy_lits_fast(d_ptr.add(anchor), lit_wp, ll, end - anchor) };
                     self.stats.observe_lits(ls);
                 }
                 let rc = apply_rep(rep, ll, best_off);
-                seqs.push(Seq {
-                    ll: ll as u32,
-                    ml: best_ml as u32,
-                    off: best_off as u32,
-                    rep_code: rc,
-                });
+                // SAFETY: `seqs` 已预留 `span / 3 + 16` 条容量。
+                unsafe {
+                    *seq_wp = Seq {
+                        ll: ll as u32,
+                        ml: best_ml as u32,
+                        off: best_off as u32,
+                        rep_code: rc,
+                    };
+                    seq_wp = seq_wp.add(1);
+                }
                 self.stats
                     .observe_seq(ll as u32, best_ml as u32, best_off as u32, rc);
                 self.stats.maybe_refresh();
@@ -291,8 +322,8 @@ impl OptParser {
             }
 
             let init_ll = (cur - anchor).min(u16::MAX as usize);
-            dp_buf[0] = OptNode {
-                cost: self.stats.ll_total_cost(init_ll),
+            dp_cost[0] = self.stats.ll_total_cost(init_ll);
+            dp_meta[0] = OptMeta {
                 off: 0,
                 rep: cur_rep32,
                 prev: 0,
@@ -307,7 +338,8 @@ impl OptParser {
                 ($upto:expr) => {{
                     let target = $upto;
                     if target > cleared_to {
-                        dp_buf[cleared_to + 1..=target].fill(OptNode::INF);
+                        // SoA 仅清零 4B `dp_cost`（比清零 32B `OptNode` 减少 8× 内存写流量）。
+                        dp_cost[cleared_to + 1..=target].fill(u32::MAX);
                         cleared_to = target;
                     }
                 }};
@@ -318,33 +350,49 @@ impl OptParser {
             let mut idx = 0usize;
             loop {
                 let pos = cur + idx;
-                let cur_node = dp_buf[idx];
+                // SAFETY: `idx < OPT_CHUNK < DP_CAP`。
+                let cur_cost = unsafe { *cost_ptr.add(idx) };
+                let cur_meta = unsafe { *meta_ptr.add(idx) };
 
                 if pos < end {
                     ensure_cleared!(idx + 1);
-                    let ll = cur_node.litlen as usize;
+                    let ll = cur_meta.litlen as usize;
                     let delta_ll = self.stats.ll_delta(ll);
-                    let lit_c = self.stats.lit_cost[d[pos] as usize] as i32;
-                    let next_cost = (cur_node.cost as i32 + lit_c + delta_ll)
-                        .max(cur_node.cost as i32 + 1) as u32;
-                    if next_cost < dp_buf[idx + 1].cost {
-                        dp_buf[idx + 1] = OptNode {
-                            cost: next_cost,
-                            off: 0,
-                            rep: cur_node.rep,
-                            prev: idx as u16,
-                            mlen: 0,
-                            litlen: (ll + 1).min(u16::MAX as usize) as u16,
-                        };
+                    // SAFETY: `pos < end <= d.len()`；`idx + 1 < DP_CAP`。
+                    unsafe {
+                        let lit_c =
+                            *self.stats.lit_cost.get_unchecked(*d_ptr.add(pos) as usize) as i32;
+                        let next_cost =
+                            (cur_cost as i32 + lit_c + delta_ll).max(cur_cost as i32 + 1) as u32;
+                        if next_cost < *cost_ptr.add(idx + 1) {
+                            *cost_ptr.add(idx + 1) = next_cost;
+                            *meta_ptr.add(idx + 1) = OptMeta {
+                                off: 0,
+                                rep: cur_meta.rep,
+                                prev: idx as u16,
+                                mlen: 0,
+                                litlen: (ll + 1).min(u16::MAX as usize) as u16,
+                            };
+                        }
                     }
                 }
 
                 let (nrep, rep_max, nc, bst_max) = if idx == 0 {
                     (nrep0, rep_max0, nc0, bst_max0)
                 } else if pos + 3 <= end {
-                    let has_ll = cur_node.litlen > 0;
-                    let (nr, rm) =
-                        Self::probe_reps3(d, pos, end, has_ll, win, cur_node.rep, &mut rep_cands);
+                    let has_ll = cur_meta.litlen > 0;
+                    // SAFETY: `pos + 3 <= end <= d.len()`。
+                    let (nr, rm) = unsafe {
+                        Self::probe_reps3_ptr(
+                            d_ptr,
+                            pos,
+                            end,
+                            has_ll,
+                            win,
+                            cur_meta.rep,
+                            &mut rep_cands,
+                        )
+                    };
                     let mut n_bst = 0usize;
                     let mut b_max = 0usize;
                     if pos >= self.bt.next_insert {
@@ -386,56 +434,59 @@ impl OptParser {
                     if reach > last_pos {
                         last_pos = reach;
                     }
-                    let has_ll = cur_node.litlen > 0;
+                    let has_ll = cur_meta.litlen > 0;
                     let ll0 = self.stats.ll0_cost;
 
                     let mut rep1_ml = 0usize;
-                    for &(rml, roff, rcode) in &rep_cands[..nrep] {
-                        let mut next_rep = cur_node.rep;
-                        let _ = apply_rep_u32(&mut next_rep, has_ll, roff);
-                        let base_c = cur_node.cost + self.stats.of_rep_cost(rcode) + ll0;
-                        if rcode == 1 && rml > rep1_ml {
-                            rep1_ml = rml;
-                        }
-                        for len in 3..=rml {
-                            let dst = idx + len;
-                            let sc = base_c + self.stats.ml_total_cost(len);
-                            if sc < dp_buf[dst].cost {
-                                dp_buf[dst] = OptNode {
-                                    cost: sc,
-                                    off: roff,
-                                    rep: next_rep,
-                                    prev: idx as u16,
-                                    mlen: len as u16,
-                                    litlen: 0,
-                                };
+                    // SAFETY: `dst = idx + len <= reach <= cleared_to < DP_CAP`。
+                    unsafe {
+                        for &(rml, roff, rcode) in &rep_cands[..nrep] {
+                            let mut next_rep = cur_meta.rep;
+                            let _ = apply_rep_u32(&mut next_rep, has_ll, roff);
+                            let base_c = cur_cost + self.stats.of_rep_cost(rcode) + ll0;
+                            if rcode == 1 && rml > rep1_ml {
+                                rep1_ml = rml;
+                            }
+                            for len in 3..=rml {
+                                let dst = idx + len;
+                                let sc = base_c + self.stats.ml_total_cost(len);
+                                if sc < *cost_ptr.add(dst) {
+                                    *cost_ptr.add(dst) = sc;
+                                    *meta_ptr.add(dst) = OptMeta {
+                                        off: roff,
+                                        rep: next_rep,
+                                        prev: idx as u16,
+                                        mlen: len as u16,
+                                        litlen: 0,
+                                    };
+                                }
                             }
                         }
-                    }
 
-                    let mut start_len = (rep1_ml + 1).max(3);
-                    for &(cand_ml, off) in &cands[..nc] {
-                        if cand_ml < start_len {
-                            continue;
-                        }
-                        let mut next_rep = cur_node.rep;
-                        let rc = apply_rep_u32(&mut next_rep, has_ll, off as u32);
-                        let base_c = cur_node.cost + self.stats.of_total_cost(off, rc) + ll0;
-                        for len in start_len..=cand_ml {
-                            let dst = idx + len;
-                            let sc = base_c + self.stats.ml_total_cost(len);
-                            if sc < dp_buf[dst].cost {
-                                dp_buf[dst] = OptNode {
-                                    cost: sc,
-                                    off: off as u32,
-                                    rep: next_rep,
-                                    prev: idx as u16,
-                                    mlen: len as u16,
-                                    litlen: 0,
-                                };
+                        let mut start_len = (rep1_ml + 1).max(3);
+                        for &(cand_ml, off) in &cands[..nc] {
+                            if cand_ml < start_len {
+                                continue;
                             }
+                            let mut next_rep = cur_meta.rep;
+                            let rc = apply_rep_u32(&mut next_rep, has_ll, off as u32);
+                            let base_c = cur_cost + self.stats.of_total_cost(off, rc) + ll0;
+                            for len in start_len..=cand_ml {
+                                let dst = idx + len;
+                                let sc = base_c + self.stats.ml_total_cost(len);
+                                if sc < *cost_ptr.add(dst) {
+                                    *cost_ptr.add(dst) = sc;
+                                    *meta_ptr.add(dst) = OptMeta {
+                                        off: off as u32,
+                                        rep: next_rep,
+                                        prev: idx as u16,
+                                        mlen: len as u16,
+                                        litlen: 0,
+                                    };
+                                }
+                            }
+                            start_len = cand_ml + 1;
                         }
-                        start_len = cand_ml + 1;
                     }
                 }
 
@@ -445,7 +496,6 @@ impl OptParser {
                 }
             }
 
-            // 若于 OPT_CHUNK 处截断，直接在已完全弛豫的边界 idx（= OPT_CHUNK）切出，避免被迫采纳越界的最长单一路径。
             let end_idx = match forced_tail {
                 Some((t_idx, _, _)) => t_idx,
                 None => idx.min(last_pos).min(end - cur),
@@ -453,9 +503,10 @@ impl OptParser {
             self.back_ops.clear();
             let mut bt = end_idx;
             while bt > 0 {
-                let node = dp_buf[bt];
-                self.back_ops.push((node.mlen, node.off));
-                bt = node.prev as usize;
+                // SAFETY: `bt <= end_idx < DP_CAP`。
+                let meta = unsafe { *meta_ptr.add(bt) };
+                self.back_ops.push((meta.mlen, meta.off));
+                bt = meta.prev as usize;
             }
             let mut pos = cur;
             for &(ml, off) in self.back_ops.iter().rev() {
@@ -465,16 +516,22 @@ impl OptParser {
                     let ll = pos - anchor;
                     if ll > 0 {
                         let ls = &d[anchor..pos];
-                        lits.extend_from_slice(ls);
+                        // SAFETY: `lits` 已预留整块容量 + 32 字节。
+                        lit_wp =
+                            unsafe { copy_lits_fast(d_ptr.add(anchor), lit_wp, ll, end - anchor) };
                         self.stats.observe_lits(ls);
                     }
                     let rc = apply_rep(rep, ll, off as usize);
-                    seqs.push(Seq {
-                        ll: ll as u32,
-                        ml: ml as u32,
-                        off,
-                        rep_code: rc,
-                    });
+                    // SAFETY: `seqs` 已预留足够容量。
+                    unsafe {
+                        *seq_wp = Seq {
+                            ll: ll as u32,
+                            ml: ml as u32,
+                            off,
+                            rep_code: rc,
+                        };
+                        seq_wp = seq_wp.add(1);
+                    }
                     self.stats.observe_seq(ll as u32, ml as u32, off, rc);
                     pos += ml as usize;
                     anchor = pos;
@@ -486,16 +543,21 @@ impl OptParser {
                 let ll = pos - anchor;
                 if ll > 0 {
                     let ls = &d[anchor..pos];
-                    lits.extend_from_slice(ls);
+                    // SAFETY: `lits` 已预留整块容量 + 32 字节。
+                    lit_wp = unsafe { copy_lits_fast(d_ptr.add(anchor), lit_wp, ll, end - anchor) };
                     self.stats.observe_lits(ls);
                 }
                 let rc = apply_rep(rep, ll, big_off);
-                seqs.push(Seq {
-                    ll: ll as u32,
-                    ml: big_ml as u32,
-                    off: big_off as u32,
-                    rep_code: rc,
-                });
+                // SAFETY: `seqs` 已预留足够容量。
+                unsafe {
+                    *seq_wp = Seq {
+                        ll: ll as u32,
+                        ml: big_ml as u32,
+                        off: big_off as u32,
+                        rep_code: rc,
+                    };
+                    seq_wp = seq_wp.add(1);
+                }
                 self.stats
                     .observe_seq(ll as u32, big_ml as u32, big_off as u32, rc);
                 let stop = pos + big_ml;
@@ -526,7 +588,13 @@ impl OptParser {
             self.stats.maybe_refresh();
         }
 
-        self.dp = dp_buf;
+        // SAFETY: `lit_wp`/`seq_wp` 精确记录本次块内写入的元素数量。
+        unsafe {
+            lits.set_len(lit_wp.offset_from(lits_base) as usize);
+            seqs.set_len(seq_wp.offset_from(seqs_base) as usize);
+        }
+        self.dp_cost = dp_cost;
+        self.dp_meta = dp_meta;
         anchor
     }
 }

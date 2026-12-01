@@ -1,23 +1,49 @@
-//! 零依赖多核并行分帧压缩与多帧并行解压调度。
+//! 零依赖多核并行分帧压缩与多帧并行解压调度（常驻线程池 + 零清零未初始化直写 + 无锁工作窃取）。
 //!
-//! - 编码端：将大输入切分为对齐块大小的独立切片，并发压缩为合法的串联 Zstd 帧；
-//!   通过每核复用 [`EncCore`] 与预分配槽位避免重复页错误与锁竞争，自动按 L2/物理核/逻辑核扩展。
+//! - 编码端：将大输入切分为对齐块大小的独立切片，通过常驻线程池与原子计数器无锁分发，
+//!   每核复用 [`EncCore`] 与预分配槽位，输出合法串联 Zstd 帧。
 //! - 解码端：先按块头线性扫描出帧边界（零解压开销），当存在多帧且输出受 `max_out` 约束时，
-//!   跨多核并发解压各帧再按序拼装，保持单帧/异常路径与单线程语义完全一致。
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+//!   在 `out` 预留的未初始化空间内切分互不重叠指针段并并发解码，全部成功后一次性 `set_len`，
+//!   彻底消除主线程 200+ MB 单线程 `memset(0)` 与每帧 `Mutex` 开销。
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::dec::{
-    DecompressOptions, State, decompress_frame_into_slice, decompress_with_state,
-    parse_frame_header,
+    DecompressOptions, State, decompress_frame_into_ptr, decompress_with_state, parse_frame_header,
 };
 use crate::enc::{BLOCK, CompressOptions, EncCore};
+use crate::pool;
 use crate::resources::{resolve_dec_threads, resolve_enc_threads};
 use crate::{Error, Result};
 
 const MAX_RETAINED_SLOTS: usize = 32;
 const MAX_RETAINED_SLOT_CAP: usize = 4 << 20;
 const MAX_RETAINED_SLOTS_BYTES: usize = 32 << 20;
+
+struct SyncMutPtr<T>(*mut T);
+
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: 由调用方保证各并发线程严格访问互不重叠的索引/地址区间。
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
+
+struct SyncSlotVec(Vec<UnsafeCell<Vec<u8>>>);
+
+impl SyncSlotVec {
+    #[inline(always)]
+    fn slot_ptr(&self, idx: usize) -> *mut Vec<u8> {
+        self.0[idx].get()
+    }
+}
+
+// SAFETY: 每个槽位 `idx` 仅被全局单调原子计数器 `next.fetch_add(1)` 唯一分派给一个线程。
+unsafe impl Sync for SyncSlotVec {}
 
 #[inline]
 fn retain_slots(mt_slots: &mut Vec<Vec<u8>>, buf: Vec<u8>, retained_bytes: &mut usize) {
@@ -72,7 +98,7 @@ fn enc_chunk_ranges(len: usize, level: i32, workers: usize) -> Option<Vec<(usize
     let (min_total, min_chunk, max_chunk) = if level <= 0 {
         (4 << 20, 2 << 20, 4 << 20)
     } else if level >= 16 {
-        (512 << 10, 256 << 10, 1 << 20)
+        (512 << 10, 256 << 10, 2 << 20)
     } else if level >= 5 {
         (768 << 10, 384 << 10, 2 << 20)
     } else {
@@ -81,7 +107,8 @@ fn enc_chunk_ranges(len: usize, level: i32, workers: usize) -> Option<Vec<(usize
     if len < min_total {
         return None;
     }
-    let target_chunks = workers.saturating_mul(3).max(2);
+    let mult = if level >= 16 { 2 } else { 3 };
+    let target_chunks = workers.saturating_mul(mult).max(2);
     let raw = len.div_ceil(target_chunks);
     let aligned = raw.div_ceil(BLOCK).saturating_mul(BLOCK);
     let chunk = aligned.clamp(min_chunk, max_chunk);
@@ -125,57 +152,57 @@ pub(crate) fn compress_parallel(
     }
     *mt_idle = 0;
 
-    if mt_workers.len() < active - 1 {
-        mt_workers.resize_with(active - 1, EncCore::new);
+    let bg_workers = active - 1;
+    if mt_workers.len() < bg_workers {
+        mt_workers.resize_with(bg_workers, EncCore::new);
     }
-    let slots: Vec<Mutex<Vec<u8>>> = (0..nchunks)
-        .map(|_| {
-            let mut b = mt_slots.pop().unwrap_or_default();
-            b.clear();
-            Mutex::new(b)
-        })
-        .collect();
+    let slots = SyncSlotVec(
+        (0..nchunks)
+            .map(|_| {
+                let mut b = mt_slots.pop().unwrap_or_default();
+                b.clear();
+                UnsafeCell::new(b)
+            })
+            .collect(),
+    );
 
     let next = AtomicUsize::new(0);
     let mut chunk_opts = *opts;
     chunk_opts.threads = 1;
-    let run_worker = |engine: &mut EncCore| {
-        let mut tmp = Vec::new();
-        loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= nchunks {
-                break;
-            }
-            {
-                let mut guard = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::swap(&mut tmp, &mut *guard);
-            }
-            tmp.clear();
-            let (a, b) = ranges[idx];
-            engine.compress_single_frame(&data[a..b], &mut tmp, &chunk_opts);
-            {
-                let mut guard = slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::swap(&mut tmp, &mut *guard);
-            }
+    let workers_ptr = SyncMutPtr(mt_workers.as_mut_ptr());
+
+    let run_engine = |engine: &mut EncCore| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= nchunks {
+            break;
         }
+        // SAFETY: 每个 `idx` 仅由原子 `fetch_add(1)` 唯一分发给单个线程，无并发冲突。
+        let slot_buf = unsafe { &mut *slots.slot_ptr(idx) };
+        slot_buf.clear();
+        let (a, b) = ranges[idx];
+        engine.compress_single_frame(&data[a..b], slot_buf, &chunk_opts);
     };
 
-    std::thread::scope(|s| {
-        let workers_slice = &mut mt_workers[..active - 1];
-        for worker in workers_slice.iter_mut() {
-            s.spawn(|| run_worker(worker));
-        }
-        run_worker(core);
-    });
+    pool::run_parallel(
+        bg_workers,
+        |widx| {
+            // SAFETY: `widx < bg_workers <= mt_workers.len()`，各后台线程独占各自 `EncCore`。
+            let engine = unsafe { &mut *workers_ptr.as_ptr().add(widx) };
+            run_engine(engine);
+        },
+        || run_engine(core),
+    );
 
     let total_comp: usize = slots
+        .0
         .iter()
-        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).len())
+        // SAFETY: 所有后台线程已汇合完毕，主线程独占全部槽位。
+        .map(|cell| unsafe { (*cell.get()).len() })
         .sum();
     out.reserve(total_comp);
     let mut retained_bytes: usize = mt_slots.iter().map(Vec::capacity).sum();
-    for slot in slots {
-        let buf = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+    for cell in slots.0 {
+        let buf = cell.into_inner();
         out.extend_from_slice(&buf);
         retain_slots(mt_slots, buf, &mut retained_bytes);
     }
@@ -331,64 +358,75 @@ pub(crate) fn decompress_parallel(
 
     let nframes = spans.len();
     let active = workers.min(nframes);
-    if mt_states.len() < active - 1 {
-        mt_states.resize_with(active - 1, || Box::new(State::new()));
+    let bg_workers = active - 1;
+    if mt_states.len() < bg_workers {
+        mt_states.resize_with(bg_workers, || Box::new(State::new()));
     }
 
-    // 零拷贝直接切片并行解码：通过 `split_at_mut` 将目标输出缓冲按帧切分为互不重叠的 `&mut [u8]`，
-    // 消除每帧临时 Vec 分配、高水位滞留与收尾单线程 200+ MB 顺序 memcpy（Amdahl 定律串行瓶颈）。
+    // 零清零未初始化预留：消除主线程 200+ MB 单线程 memset(0) 串行瓶颈（Amdahl 定律），
+    // 各线程独占写入互不重叠的 `[dst_base + off .. dst_base + off + frame_len)`，
+    // 全部成功后统一 `set_len(orig_len + total)`；任意帧失败时 `out.len()` 仍为 `orig_len`。
     let orig_len = out.len();
-    if orig_len == 0 && out.capacity() < total {
-        *out = vec![0u8; total];
-    } else {
-        out.resize(orig_len + total, 0);
-    }
+    out.reserve(total);
+    // SAFETY: `out.capacity() >= orig_len + total`。
+    let dst_base = SyncMutPtr(unsafe { out.as_mut_ptr().add(orig_len) });
 
-    let mut slice_slots: Vec<Mutex<Option<&mut [u8]>>> = Vec::with_capacity(nframes);
-    let mut rem_slice = &mut out[orig_len..orig_len + total];
+    let mut offsets = Vec::with_capacity(nframes);
+    let mut acc = 0usize;
     for sp in &spans {
         let frame_len = sp.uncomp_len.expect("checked known") as usize;
-        let (head, tail) = rem_slice.split_at_mut(frame_len);
-        slice_slots.push(Mutex::new(Some(head)));
-        rem_slice = tail;
+        offsets.push((acc, frame_len));
+        acc += frame_len;
     }
+    debug_assert_eq!(acc, total);
 
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let run_worker = |st: &mut State| {
-        loop {
-            if failed.load(Ordering::Relaxed) {
-                break;
-            }
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= nframes {
-                break;
-            }
-            let slice_opt = {
-                let mut guard = slice_slots[idx].lock().unwrap_or_else(|e| e.into_inner());
-                guard.take()
-            };
-            if let Some(dst_slice) = slice_opt {
-                let sp = &spans[idx];
-                if decompress_frame_into_slice(st, &data[sp.start..sp.end], dst_slice).is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                }
-            }
+    let states_ptr = SyncMutPtr(mt_states.as_mut_ptr());
+
+    let run_dec = |st: &mut State| loop {
+        if failed.load(Ordering::Relaxed) {
+            break;
+        }
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= nframes {
+            break;
+        }
+        let sp = &spans[idx];
+        let (off, frame_len) = offsets[idx];
+        // SAFETY: 各帧 `(off, frame_len)` 互不重叠且总和等于 `total`；
+        // `decompress_frame_into_ptr` 末尾 32B 采用精确拷贝，绝不越过 `dst_ptr + frame_len`。
+        let res = unsafe {
+            decompress_frame_into_ptr(
+                st,
+                &data[sp.start..sp.end],
+                dst_base.as_ptr().add(off),
+                frame_len,
+            )
+        };
+        if res.is_err() {
+            failed.store(true, Ordering::Release);
         }
     };
 
-    std::thread::scope(|s| {
-        let states_slice = &mut mt_states[..active - 1];
-        for worker_st in states_slice.iter_mut() {
-            s.spawn(|| run_worker(worker_st));
-        }
-        run_worker(state);
-    });
+    pool::run_parallel(
+        bg_workers,
+        |widx| {
+            // SAFETY: `widx < bg_workers <= mt_states.len()`，各后台线程独占各自 `Box<State>`。
+            let worker_st = unsafe { &mut *states_ptr.as_ptr().add(widx) };
+            run_dec(worker_st);
+        },
+        || run_dec(state),
+    );
 
-    if failed.load(Ordering::Relaxed) {
-        // 异常路径回滚长度并退回单线程，严格保持前缀完整块与精确错误码。
-        out.truncate(orig_len);
+    if failed.load(Ordering::Acquire) {
+        // `out.len()` 从未被推进，直接退回单线程以保持前缀完整块与精确错误码。
         return decompress_with_state(state, data, out, max_out);
+    }
+
+    // SAFETY: 全部 `nframes` 帧均返回 `Ok(())` 且覆盖 `[orig_len .. orig_len + total)` 每一字节。
+    unsafe {
+        out.set_len(orig_len + total);
     }
     Ok(())
 }

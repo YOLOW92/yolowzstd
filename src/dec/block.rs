@@ -1,14 +1,22 @@
-//! 块级字面量解析与序列段调度（流式 Vec 写入与零拷贝直接切片写入）。
+//! 块级字面量解析与序列段调度（零清零未初始化缓冲直写 + 多帧并发直写）。
 use crate::bits::{RevBits, RevCursor};
 use crate::huff::{self, HuffTable};
 use crate::{Error, Result};
 
 use super::seq::{
-    SeqLoopState, apply_seq_exact, apply_seq_slice, finish_slow_seqs, mask64, read_long_seq,
-    run_seq_loop, update_hist,
+    SeqLoopState, apply_seq_exact_ptr, apply_seq_fast_scalar, finish_slow_seqs, mask64,
+    read_long_seq, run_seq_loop, update_hist,
 };
 use super::tables::{Kind, predefs, prepare_seq_table};
 use super::{MAX_BLOCK, State, parse_frame_header, push};
+
+/// 确保 `scratch` 容量至少 `need` 字节，不做无谓全段清零。
+#[inline(always)]
+fn ensure_scratch_cap(scratch: &mut Vec<u8>, need: usize) {
+    if scratch.capacity() < need {
+        scratch.reserve(need - scratch.len());
+    }
+}
 
 fn literals<'a>(
     b: &'a [u8],
@@ -44,17 +52,23 @@ fn literals<'a>(
             if let Some(padded) = b.get(hl..hl + n + 32) {
                 return Ok((Some(padded), n, hl + n));
             }
-            if scratch.len() < n + 32 {
-                scratch.resize(n + 32, 0);
+            ensure_scratch_cap(scratch, n + 32);
+            // SAFETY: `scratch` 容量 >= `n + 32`；拷贝 `n` 字节并清零 32B wildcopy 尾余量，全段初始化。
+            unsafe {
+                let dst = scratch.as_mut_ptr();
+                core::ptr::copy_nonoverlapping(s.as_ptr(), dst, n);
+                core::ptr::write_bytes(dst.add(n), 0, 32);
+                scratch.set_len(n + 32);
             }
-            scratch[..n].copy_from_slice(s);
             return Ok((None, n, hl + n));
         }
         let val = *b.get(hl).ok_or(Error::Corrupt("rle literal truncated"))?;
-        if scratch.len() < n + 32 {
-            scratch.resize(n + 32, val);
+        ensure_scratch_cap(scratch, n + 32);
+        // SAFETY: `scratch` 容量 >= `n + 32`；单次 `write_bytes` 填充全段并更新长度。
+        unsafe {
+            core::ptr::write_bytes(scratch.as_mut_ptr(), val, n + 32);
+            scratch.set_len(n + 32);
         }
-        scratch[..n + 32].fill(val);
         return Ok((None, n, hl + 1));
     }
     let (hl, bits, four) = match sf {
@@ -86,10 +100,14 @@ fn literals<'a>(
         }
         body
     };
-    if scratch.len() < regen + 32 {
-        scratch.resize(regen + 32, 0);
+    ensure_scratch_cap(scratch, regen + 32);
+    // SAFETY: `scratch` 容量 >= `regen + 32`；解码完成后立即写 32B 尾零余量并设置 `len = regen + 32`。
+    unsafe {
+        let ptr = scratch.as_mut_ptr();
+        huff::decode_into_ptr(huff, streams, four, ptr, regen)?;
+        core::ptr::write_bytes(ptr.add(regen), 0, 32);
+        scratch.set_len(regen + 32);
     }
-    huff::decode_into(huff, streams, four, &mut scratch[..regen])?;
     Ok((None, regen, hl + comp))
 }
 
@@ -174,27 +192,33 @@ fn load_seq_tables(b: &[u8], p: &mut usize, st: &mut State) -> Result<()> {
     Ok(())
 }
 
+/// 在帧相对未初始化缓冲 `dst_ptr[..dst_len]` 上执行整块序列，返回最终绝对位置 `start + final_rel`。
+///
+/// # Safety
+/// - `dst_ptr` 指向帧起点 `start` 处至少 `dst_len` 字节的可写缓冲（`dst_len >= block_end_cap - start`）；
+/// - `[dst_ptr, dst_ptr + (block_base - start))` 已全部初始化；
+/// - `lit_raw`（若为 `Some`）或 `st.lits` 至少含 `lit_len + 32` 字节可读已初始化数据；
+/// - 返回 `Ok(final_pos)` 后 `[dst_ptr, dst_ptr + (final_pos - start))` 已全部初始化。
 #[allow(clippy::too_many_arguments)]
-fn exec_block_seqs(
+unsafe fn exec_block_seqs_ptr(
     seq_data: &[u8],
     cur: &mut RevCursor,
     nseq: usize,
     st: &mut State,
     lit_raw: Option<&[u8]>,
     lit_len: usize,
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
     block_base: usize,
     start: usize,
     win_limit: usize,
     block_end_cap: usize,
     max_block_end: usize,
 ) -> Result<usize> {
-    let lits = &(lit_raw.unwrap_or(&st.lits))[..lit_len + 32];
+    let lits_ptr = lit_raw.unwrap_or(&st.lits).as_ptr();
     let tables = &st.tables;
     let batch = &mut st.seq_batch;
 
-    // 帧内相对切片：start 归零，使 LLVM 静态证明 off <= p 及 wildcopy 无界内溢出错检。
-    let dst = &mut dst[start..];
     let block_base = block_base - start;
     let block_end_cap = block_end_cap - start;
     let max_block_end = max_block_end - start;
@@ -205,7 +229,7 @@ fn exec_block_seqs(
     let mut lp = 0usize;
     let mut pos = block_base;
     let mut hist = st.hist;
-    let fast_end_cap = block_end_cap.min(dst.len().saturating_sub(32));
+    let fast_end_cap = block_end_cap.min(dst_len.saturating_sub(32));
 
     let mut slow_r: Option<RevBits<'_>> = None;
     if cur.cur >= 8 {
@@ -233,18 +257,23 @@ fn exec_block_seqs(
         };
         let limit = nseq.saturating_sub(1);
         loop {
-            run_seq_loop(
-                &mut s,
-                nseq,
-                seq_data,
-                tables,
-                batch,
-                lits,
-                dst,
-                block_end_cap,
-                win_limit,
-                max_block_end,
-            )?;
+            // SAFETY: 调用方保证 `dst_ptr` 与 `lits_ptr` 边界。
+            unsafe {
+                run_seq_loop(
+                    &mut s,
+                    nseq,
+                    seq_data,
+                    tables,
+                    batch,
+                    lits_ptr,
+                    lit_len,
+                    dst_ptr,
+                    dst_len,
+                    block_end_cap,
+                    win_limit,
+                    max_block_end,
+                )?;
+            }
             if s.seq_idx >= limit || s.cur.cur < 8 || s.cur.cur > seq_data.len() {
                 break;
             }
@@ -264,33 +293,39 @@ fn exec_block_seqs(
             let off = update_hist(ofv, llen, &mut s.hist);
             let step = llen as usize + mlen as usize;
             if s.pos <= fast_end_cap && step <= fast_end_cap - s.pos {
-                apply_seq_slice(
-                    llen,
-                    mlen,
-                    off,
-                    lits,
-                    lit_len,
-                    &mut s.lp,
-                    dst,
-                    fast_end_cap,
-                    &mut s.pos,
-                    win_limit,
-                    max_block_end,
-                )?;
+                // SAFETY: `s.pos + step <= fast_end_cap <= dst_len - 32`。
+                unsafe {
+                    apply_seq_fast_scalar(
+                        llen,
+                        mlen,
+                        off,
+                        lits_ptr,
+                        lit_len,
+                        &mut s.lp,
+                        dst_ptr,
+                        fast_end_cap,
+                        &mut s.pos,
+                        win_limit,
+                        max_block_end,
+                    )?;
+                }
             } else {
-                apply_seq_exact(
-                    llen,
-                    mlen,
-                    off,
-                    lits,
-                    lit_len,
-                    &mut s.lp,
-                    dst,
-                    block_end_cap,
-                    &mut s.pos,
-                    win_limit,
-                    max_block_end,
-                )?;
+                // SAFETY: `dst_ptr` 至少 `block_end_cap` 可写。
+                unsafe {
+                    apply_seq_exact_ptr(
+                        llen,
+                        mlen,
+                        off,
+                        lits_ptr,
+                        lit_len,
+                        &mut s.lp,
+                        dst_ptr,
+                        block_end_cap,
+                        &mut s.pos,
+                        win_limit,
+                        max_block_end,
+                    )?;
+                }
             }
             s.seq_idx += 1;
             if res.6.is_some() {
@@ -315,25 +350,29 @@ fn exec_block_seqs(
     }
 
     let r = slow_r.unwrap_or_else(|| cur.into_rev(seq_data));
-    let final_rel = finish_slow_seqs(
-        seq_idx,
-        nseq,
-        sl,
-        so,
-        sm,
-        r,
-        tables,
-        lits,
-        lp,
-        lit_len,
-        dst,
-        pos,
-        win_limit,
-        block_end_cap,
-        max_block_end,
-        hist,
-        &mut st.hist,
-    )?;
+    // SAFETY: `dst_ptr` 与 `lits_ptr` 边界由调用方保证，`[0..pos)` 已初始化。
+    let final_rel = unsafe {
+        finish_slow_seqs(
+            seq_idx,
+            nseq,
+            sl,
+            so,
+            sm,
+            r,
+            tables,
+            lits_ptr,
+            lp,
+            lit_len,
+            dst_ptr,
+            dst_len,
+            pos,
+            win_limit,
+            block_end_cap,
+            max_block_end,
+            hist,
+            &mut st.hist,
+        )?
+    };
     Ok(start + final_rel)
 }
 
@@ -367,40 +406,57 @@ pub(super) fn block(
         + frame_rem
             .map_or(max_by_out, |rem| rem.min(max_by_out))
             .min(block_max);
-    out.resize(block_end_cap + 32, 0);
 
-    let dst = &mut out[..block_end_cap + 32];
-
-    match exec_block_seqs(
-        seq_data,
-        &mut cur,
-        nseq,
-        st,
-        lit_raw,
-        lit_len,
-        dst,
-        block_base,
-        start,
-        win_limit,
-        block_end_cap,
-        max_block_end,
-    ) {
-        Ok(final_pos) => {
-            out.truncate(final_pos);
-            Ok(())
-        }
-        Err(e) => {
-            out.truncate(block_base);
-            Err(e)
-        }
+    // 零清零预留未初始化写空间：彻底消除每 128 KiB 块的冗余 memset(0) 写带宽开销。
+    let need = block_end_cap + 32;
+    if out.capacity() < need {
+        out.reserve(need - out.len());
     }
+
+    // SAFETY:
+    // - `out.capacity() >= need == block_end_cap + 32`，故 `out.as_mut_ptr().add(start)` 后至少有 `need - start` 字节可写；
+    // - `[start..block_base)` 已由前面完整块初始化；
+    // - 仅在 `Ok(final_pos)` 且 `[block_base..final_pos)` 全部写入后调用 `out.set_len(final_pos)`；
+    // - 若返回 `Err`，`out.len()` 保持 `block_base`，绝不暴露任何未初始化字节。
+    let final_pos = unsafe {
+        exec_block_seqs_ptr(
+            seq_data,
+            &mut cur,
+            nseq,
+            st,
+            lit_raw,
+            lit_len,
+            out.as_mut_ptr().add(start),
+            need - start,
+            block_base,
+            start,
+            win_limit,
+            block_end_cap,
+            max_block_end,
+        )?
+    };
+    debug_assert!(final_pos <= block_end_cap);
+    // SAFETY: `exec_block_seqs_ptr` 返回 `Ok(final_pos)` 保证 `[0..final_pos)` 已全部初始化且 `<= out.capacity()`。
+    unsafe {
+        out.set_len(final_pos);
+    }
+    Ok(())
 }
 
-/// 将单帧直接解码写入已预分配的精确目标切片 `dst`（零额外堆分配、零尾随 memcpy，专用于多核并行解压）。
-pub(crate) fn decompress_frame_into_slice(
+/// 将单帧直接解码写入已预分配（可未初始化）的精确目标指针 `dst_ptr[..dst_len]`
+/// （零清零、零额外堆分配、零尾随 memcpy，专用于多核并行解压）。
+///
+/// 末尾 32 字节内自动使用 `apply_seq_exact_ptr`，严格不越过 `dst_ptr + dst_len` 1 字节，
+/// 确保并发解码相邻帧时无任何数据竞争。
+///
+/// # Safety
+/// - `dst_ptr` 指向独占可写的至少 `dst_len` 字节内存（允许未初始化）；
+/// - 返回 `Ok(())` 后 `[dst_ptr, dst_ptr + dst_len)` 已全部初始化。
+pub(crate) unsafe fn decompress_frame_into_ptr(
     st: &mut State,
     frame_with_magic: &[u8],
-    dst: &mut [u8],
+    dst_ptr: *mut u8,
+    dst_len: usize,
 ) -> Result<()> {
     let magic = frame_with_magic
         .get(..4)
@@ -414,7 +470,7 @@ pub(crate) fn decompress_frame_into_slice(
     let Some(expected) = fh.uncomp_len else {
         return Err(Error::Corrupt("missing frame content size"));
     };
-    if usize::try_from(expected).ok() != Some(dst.len()) {
+    if usize::try_from(expected).ok() != Some(dst_len) {
         return Err(Error::Corrupt("frame content size mismatch"));
     }
     let block_max = fh.block_max();
@@ -438,10 +494,13 @@ pub(crate) fn decompress_frame_into_slice(
                 let b = d
                     .get(p..p + size)
                     .ok_or(Error::Corrupt("truncated raw block"))?;
-                if pos + size > dst.len() {
+                if pos + size > dst_len {
                     return Err(Error::Corrupt("frame content size mismatch"));
                 }
-                dst[pos..pos + size].copy_from_slice(b);
+                // SAFETY: `pos + size <= dst_len`。
+                unsafe {
+                    core::ptr::copy_nonoverlapping(b.as_ptr(), dst_ptr.add(pos), size);
+                }
                 pos += size;
                 p += size;
             }
@@ -450,10 +509,13 @@ pub(crate) fn decompress_frame_into_slice(
                     return Err(Error::Corrupt("rle block too large"));
                 }
                 let b = *d.get(p).ok_or(Error::Corrupt("truncated rle block"))?;
-                if pos + size > dst.len() {
+                if pos + size > dst_len {
                     return Err(Error::Corrupt("frame content size mismatch"));
                 }
-                dst[pos..pos + size].fill(b);
+                // SAFETY: `pos + size <= dst_len`。
+                unsafe {
+                    core::ptr::write_bytes(dst_ptr.add(pos), b, size);
+                }
                 pos += size;
                 p += 1;
             }
@@ -469,32 +531,40 @@ pub(crate) fn decompress_frame_into_slice(
                     .get(p..p + size)
                     .ok_or(Error::Corrupt("truncated block"))?;
                 let (lit_raw, lit_len, nseq, mut bp) = parse_seq_header(b, st, block_max)?;
-                let block_end_cap = (pos + block_max).min(dst.len());
+                let block_end_cap = (pos + block_max).min(dst_len);
                 if nseq == 0 {
                     if pos + lit_len > block_end_cap {
                         return Err(Error::Corrupt("frame content size mismatch"));
                     }
                     let lits = lit_raw.unwrap_or(&st.lits);
-                    dst[pos..pos + lit_len].copy_from_slice(&lits[..lit_len]);
+                    // SAFETY: `pos + lit_len <= block_end_cap <= dst_len`。
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(lits.as_ptr(), dst_ptr.add(pos), lit_len);
+                    }
                     pos += lit_len;
                 } else {
                     load_seq_tables(b, &mut bp, st)?;
                     let seq_data = b.get(bp..).unwrap_or(&[]);
                     let mut cur = RevCursor::new(seq_data)?;
-                    pos = exec_block_seqs(
-                        seq_data,
-                        &mut cur,
-                        nseq,
-                        st,
-                        lit_raw,
-                        lit_len,
-                        dst,
-                        pos,
-                        0,
-                        win_limit,
-                        block_end_cap,
-                        block_end_cap,
-                    )?;
+                    // SAFETY: `dst_ptr` 独占拥有 `dst_len` 字节，`[0..pos)` 已初始化；
+                    // `exec_block_seqs_ptr` 严格限制在 `dst_len` 内写，永不越界。
+                    pos = unsafe {
+                        exec_block_seqs_ptr(
+                            seq_data,
+                            &mut cur,
+                            nseq,
+                            st,
+                            lit_raw,
+                            lit_len,
+                            dst_ptr,
+                            dst_len,
+                            pos,
+                            0,
+                            win_limit,
+                            block_end_cap,
+                            block_end_cap,
+                        )?
+                    };
                 }
                 p += size;
             }
@@ -504,7 +574,7 @@ pub(crate) fn decompress_frame_into_slice(
             break;
         }
     }
-    if pos != dst.len() {
+    if pos != dst_len {
         return Err(Error::Corrupt("frame content size mismatch"));
     }
     if fh.checksum {
@@ -512,7 +582,9 @@ pub(crate) fn decompress_frame_into_slice(
             .get(p..p + 4)
             .ok_or(Error::Corrupt("truncated checksum"))?;
         let want = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        if crate::xxh::xxh64(dst) as u32 != want {
+        // SAFETY: `pos == dst_len`，整个 `[dst_ptr, dst_ptr + dst_len)` 已全部初始化。
+        let decoded = unsafe { core::slice::from_raw_parts(dst_ptr, dst_len) };
+        if crate::xxh::xxh64(decoded) as u32 != want {
             return Err(Error::Corrupt("checksum mismatch"));
         }
         p += 4;

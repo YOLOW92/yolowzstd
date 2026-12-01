@@ -2,7 +2,11 @@
 //! - level 12..=15（及超大输入回退路径）：后缀二叉搜索树（Pavlov/Collet 子树拼接 + 跨块字典序不变量）+ 2 步率失真前瞻；
 //! - level 16..=22 的熵代价最优解析器见 [`crate::opt`]。
 use crate::enc::Seq;
-use crate::lz::{MIN, Position, apply_rep, h_long, match_score, mlen, probe_reps, rd, rd4};
+use crate::hw::{mlen_ptr, prefetch_t0};
+use crate::lz::{
+    MIN, Position, apply_rep, copy_lits_fast, h_long, match_score, mlen, probe_reps, rd, rd_ptr,
+    rd4, rd4_ptr,
+};
 use crate::resources::Budget;
 
 #[inline(always)]
@@ -236,98 +240,114 @@ impl<P: Position> Chain<P> {
         nc: &mut usize,
         max_ml: &mut usize,
     ) {
-        if p + MIN > end {
+        if end > d.len() || p + MIN > end {
             return;
         }
         let d_len = d.len();
+        let d_ptr = d.as_ptr();
         let base = self.base;
         let bits = self.active_bits;
+        let hmask = (1usize << bits) - 1;
         let wmask = self.win_mask;
         let win_cap = wmask + 1;
         let new_pv = P::from_raw(base + p + 1);
         let blk_cap = end - p;
 
-        let v32 = rd4(d, p);
-        let h = h4(v32, bits);
-        let mut raw = self.head[h].to_raw();
-        self.head[h] = new_pv;
-        self.next = self.next.max(p + 1);
+        debug_assert!(
+            self.head.len() > hmask && self.long.len() > hmask && self.prev.len() >= win_cap * 2
+        );
+        let head_ptr = self.head.as_mut_ptr();
+        let long_ptr = self.long.as_mut_ptr();
+        let prev_ptr = self.prev.as_mut_ptr();
 
-        let mut smaller_slot = (p & wmask) * 2;
-        let mut larger_slot = smaller_slot + 1;
-        let mut common_smaller = 0usize;
-        let mut common_larger = 0usize;
+        // SAFETY: 所有指针访问均有 `end <= d_len`、`hmask` 与 `wmask` 约束。
+        unsafe {
+            let v32 = rd4_ptr(d_ptr, p);
+            let h = h4(v32, bits) & hmask;
+            let mut raw = (*head_ptr.add(h)).to_raw();
+            *head_ptr.add(h) = new_pv;
+            if p + 1 > self.next {
+                self.next = p + 1;
+            }
 
-        for _ in 0..nb_comp {
-            if raw <= base {
-                self.prev[smaller_slot] = P::EMPTY;
-                self.prev[larger_slot] = P::EMPTY;
-                break;
-            }
-            let c = raw - base - 1;
-            if c >= p || p - c > win_limit || p - c >= win_cap {
-                self.prev[smaller_slot] = P::EMPTY;
-                self.prev[larger_slot] = P::EMPTY;
-                break;
-            }
-            let m_common = common_smaller.min(common_larger);
-            let ml = if m_common == 0 && c + 8 <= d_len && p + 8 <= d_len {
-                let diff = rd(d, c) ^ rd(d, p);
-                if diff != 0 {
-                    (diff.trailing_zeros() >> 3) as usize
-                } else {
-                    8 + mlen(d, c + 8, p + 8, d_len)
+            let mut smaller_slot = (p & wmask) * 2;
+            let mut larger_slot = smaller_slot + 1;
+            let mut common_smaller = 0usize;
+            let mut common_larger = 0usize;
+            let p_has8 = p + 8 <= d_len;
+            let pv64 = if p_has8 { rd_ptr(d_ptr, p) } else { 0 };
+
+            for _ in 0..nb_comp {
+                if raw <= base {
+                    *prev_ptr.add(smaller_slot) = P::EMPTY;
+                    *prev_ptr.add(larger_slot) = P::EMPTY;
+                    break;
                 }
-            } else {
-                m_common + mlen(d, c + m_common, p + m_common, d_len)
-            };
-            let blk_ml = ml.min(blk_cap);
-            if COLLECT && blk_ml >= MIN && blk_ml > *max_ml && *nc < cands.len() {
-                *max_ml = blk_ml;
-                cands[*nc] = (blk_ml, p - c, 0);
-                *nc += 1;
-            }
-            if ml >= sufficient {
-                // Pavlov/Collet 精确子树拼接：所有 bt_step 共享同一 sufficient 阈值，保留 c 的左右子树
+                let c = raw - base - 1;
+                if c >= p || p - c > win_limit || p - c >= win_cap {
+                    *prev_ptr.add(smaller_slot) = P::EMPTY;
+                    *prev_ptr.add(larger_slot) = P::EMPTY;
+                    break;
+                }
                 let c_slot = (c & wmask) * 2;
-                self.prev[smaller_slot] = self.prev[c_slot];
-                self.prev[larger_slot] = self.prev[c_slot + 1];
-                smaller_slot = usize::MAX;
-                break;
-            }
-            if p + ml >= d_len {
-                break;
-            }
-            if d[c + ml] < d[p + ml] {
-                self.prev[smaller_slot] = P::from_raw(raw);
-                smaller_slot = (c & wmask) * 2 + 1;
-                common_smaller = ml;
-                raw = self.prev[smaller_slot].to_raw();
-            } else {
-                self.prev[larger_slot] = P::from_raw(raw);
-                larger_slot = (c & wmask) * 2;
-                common_larger = ml;
-                raw = self.prev[larger_slot].to_raw();
-            }
-        }
-        if smaller_slot != usize::MAX {
-            self.prev[smaller_slot] = P::EMPTY;
-            self.prev[larger_slot] = P::EMPTY;
-        }
+                prefetch_t0(prev_ptr.add(c_slot) as *const u8);
 
-        // 7B 长表放于 BST 之后查询：绝不遮蔽 BST 收集到的更近距帕累托候选
-        if p + 8 <= d_len {
-            let hl = h_long(rd(d, p), bits);
-            let old_l = self.long[hl].to_raw();
-            self.long[hl] = new_pv;
-            if COLLECT && old_l > base {
-                let c = old_l - base - 1;
-                if c < p && p - c <= win_limit && p - c < win_cap {
-                    let ml = mlen(d, c, p, end);
-                    if ml >= MIN && ml > *max_ml && *nc < cands.len() {
-                        *max_ml = ml;
-                        cands[*nc] = (ml, p - c, 0);
-                        *nc += 1;
+                let m_common = common_smaller.min(common_larger);
+                let ml = if m_common == 0 && p_has8 {
+                    let diff = rd_ptr(d_ptr, c) ^ pv64;
+                    if diff != 0 {
+                        (diff.trailing_zeros() >> 3) as usize
+                    } else {
+                        8 + mlen_ptr(d_ptr, c + 8, p + 8, d_len)
+                    }
+                } else {
+                    m_common + mlen_ptr(d_ptr, c + m_common, p + m_common, d_len)
+                };
+                let blk_ml = ml.min(blk_cap);
+                if COLLECT && blk_ml >= MIN && blk_ml > *max_ml && *nc < cands.len() {
+                    *max_ml = blk_ml;
+                    *cands.get_unchecked_mut(*nc) = (blk_ml, p - c, 0);
+                    *nc += 1;
+                }
+                if ml >= sufficient {
+                    *prev_ptr.add(smaller_slot) = *prev_ptr.add(c_slot);
+                    *prev_ptr.add(larger_slot) = *prev_ptr.add(c_slot + 1);
+                    smaller_slot = usize::MAX;
+                    break;
+                }
+                if p + ml >= d_len {
+                    break;
+                }
+                if *d_ptr.add(c + ml) < *d_ptr.add(p + ml) {
+                    *prev_ptr.add(smaller_slot) = P::from_raw(raw);
+                    smaller_slot = c_slot + 1;
+                    common_smaller = ml;
+                    raw = (*prev_ptr.add(smaller_slot)).to_raw();
+                } else {
+                    *prev_ptr.add(larger_slot) = P::from_raw(raw);
+                    larger_slot = c_slot;
+                    common_larger = ml;
+                    raw = (*prev_ptr.add(larger_slot)).to_raw();
+                }
+            }
+            if smaller_slot != usize::MAX {
+                *prev_ptr.add(smaller_slot) = P::EMPTY;
+                *prev_ptr.add(larger_slot) = P::EMPTY;
+            }
+
+            if p_has8 {
+                let hl = h_long(pv64, bits) & hmask;
+                let old_l = (*long_ptr.add(hl)).to_raw();
+                *long_ptr.add(hl) = new_pv;
+                if COLLECT && old_l > base {
+                    let c = old_l - base - 1;
+                    if c < p && p - c <= win_limit && p - c < win_cap {
+                        let ml = mlen_ptr(d_ptr, c, p, end);
+                        if ml >= MIN && ml > *max_ml && *nc < cands.len() {
+                            *max_ml = ml;
+                            *cands.get_unchecked_mut(*nc) = (ml, p - c, 0);
+                            *nc += 1;
+                        }
                     }
                 }
             }
@@ -380,9 +400,17 @@ impl<P: Position> Chain<P> {
         seqs: &mut Vec<Seq>,
         lits: &mut Vec<u8>,
     ) -> usize {
-        if end > d.len() {
+        if end > d.len() || end.saturating_sub(start) < MIN {
             return start;
         }
+        let span = end - start;
+        lits.reserve(span + 32);
+        seqs.reserve(span / 4 + 16);
+        let d_ptr = d.as_ptr();
+        let lits_base = lits.as_mut_ptr();
+        let seqs_base = seqs.as_mut_ptr();
+        let mut lit_wp = unsafe { lits_base.add(lits.len()) };
+        let mut seq_wp = unsafe { seqs_base.add(seqs.len()) };
         let (mut i, mut anchor, mut miss) = (start, start, 0usize);
         let mut dummy = [(0usize, 0usize, 0u8); 1];
         while i + MIN <= end {
@@ -404,19 +432,23 @@ impl<P: Position> Chain<P> {
                 steps += 1;
             }
             let (_, off, mut len) = cur;
-            while i > anchor && off < i && d[i - 1] == d[i - off - 1] {
-                i -= 1;
-                len += 1;
+            // SAFETY: `i > anchor >= 0` 且 `off < i < end <= d.len()`；输出缓冲预留充足。
+            unsafe {
+                while i > anchor && off < i && *d_ptr.add(i - 1) == *d_ptr.add(i - off - 1) {
+                    i -= 1;
+                    len += 1;
+                }
+                let ll = i - anchor;
+                lit_wp = copy_lits_fast(d_ptr.add(anchor), lit_wp, ll, end - anchor);
+                let rep_code = apply_rep(rep, ll, off);
+                *seq_wp = Seq {
+                    ll: ll as u32,
+                    ml: len as u32,
+                    off: off as u32,
+                    rep_code,
+                };
+                seq_wp = seq_wp.add(1);
             }
-            let ll = i - anchor;
-            lits.extend_from_slice(&d[anchor..i]);
-            let rep_code = apply_rep(rep, ll, off);
-            seqs.push(Seq {
-                ll: ll as u32,
-                ml: len as u32,
-                off: off as u32,
-                rep_code,
-            });
             let stop = i + len;
             let stride = (len / 12).max(1);
             let mut p = self.next.max(i + 1);
@@ -439,6 +471,11 @@ impl<P: Position> Chain<P> {
             self.next = self.next.max(stop);
             i = stop;
             anchor = i;
+        }
+        // SAFETY: `lit_wp`/`seq_wp` 精确推进了本次块内写入的元素数量。
+        unsafe {
+            lits.set_len(lit_wp.offset_from(lits_base) as usize);
+            seqs.set_len(seq_wp.offset_from(seqs_base) as usize);
         }
         anchor
     }

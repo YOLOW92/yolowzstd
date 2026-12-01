@@ -1146,3 +1146,137 @@ fn adversarial_opt_chunk_tail_truncation_exact_boundaries() {
         }
     }
 }
+
+#[test]
+fn adversarial_persistent_pool_concurrent_contention() {
+    // 多个外部线程并发触发多线程编解码，检验持久化线程池争用回退无死锁、无数据竞争
+    let payload =
+        b"{\"pool\":true,\"zstd\":3,\"msg\":\"concurrent_contention_check_0123456789\"}\n"
+            .repeat(12_000);
+    let handles: Vec<_> = (0..6)
+        .map(|tid| {
+            let data = payload.clone();
+            std::thread::spawn(move || {
+                let mut comp = Compressor::new();
+                let mut dec = Decompressor::new();
+                for &lvl in &[1, 3, 9] {
+                    let copts = CompressOptions::new(lvl).with_threads(4);
+                    let z = comp.compress_with(&data, &copts);
+                    let dopts = DecompressOptions::new().with_threads(4);
+                    let out = dec
+                        .decompress_with(&z, &dopts, data.len())
+                        .unwrap_or_else(|e| panic!("tid={tid} L{lvl} decode err: {e:?}"));
+                    assert_eq!(out, data, "tid={tid} L{lvl} mismatch");
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adversarial_guard_page_zero_overread_all_levels() {
+    // 将输入切片紧贴末尾 PROT_NONE 护卫页，验证编码器/解码器与 SIMD/BMI2 汇编内核绝不越界读取 1 字节
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut core::ffi::c_void,
+            length: usize,
+            prot: core::ffi::c_int,
+            flags: core::ffi::c_int,
+            fd: core::ffi::c_int,
+            offset: isize,
+        ) -> *mut core::ffi::c_void;
+        fn mprotect(
+            addr: *mut core::ffi::c_void,
+            len: usize,
+            prot: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+        fn munmap(addr: *mut core::ffi::c_void, length: usize) -> core::ffi::c_int;
+    }
+    const PROT_NONE: core::ffi::c_int = 0;
+    const PROT_READ: core::ffi::c_int = 1;
+    const PROT_WRITE: core::ffi::c_int = 2;
+    const MAP_PRIVATE: core::ffi::c_int = 0x02;
+    const MAP_ANONYMOUS: core::ffi::c_int = 0x20;
+    const PAGE: usize = 4096;
+
+    struct GuardBuf {
+        base: *mut u8,
+        total: usize,
+        data_ptr: *mut u8,
+        len: usize,
+    }
+    impl GuardBuf {
+        fn new(src: &[u8]) -> Self {
+            let pages = src.len().div_ceil(PAGE).max(1);
+            let total = (pages + 2) * PAGE;
+            let raw = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    total,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(raw as isize, -1, "mmap failed");
+            let base = raw as *mut u8;
+            unsafe {
+                assert_eq!(mprotect(base.cast(), PAGE, PROT_NONE), 0);
+                assert_eq!(
+                    mprotect(base.add((pages + 1) * PAGE).cast(), PAGE, PROT_NONE),
+                    0
+                );
+                // 右对齐贴紧尾部 PROT_NONE 护卫页（越界读 1 字节即触发 SIGSEGV）
+                let data_ptr = base.add((pages + 1) * PAGE - src.len());
+                core::ptr::copy_nonoverlapping(src.as_ptr(), data_ptr, src.len());
+                Self {
+                    base,
+                    total,
+                    data_ptr,
+                    len: src.len(),
+                }
+            }
+        }
+        fn as_slice(&self) -> &[u8] {
+            unsafe { core::slice::from_raw_parts(self.data_ptr, self.len) }
+        }
+    }
+    impl Drop for GuardBuf {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = munmap(self.base.cast(), self.total);
+            }
+        }
+    }
+
+    let mut base_data = Vec::new();
+    let mut s = 0x1357_9BDF_2468_ACE0u64;
+    for i in 0..70_000usize {
+        if i % 64 < 28 {
+            base_data.push(b"abcdefghijklmnopqrstuvwxyz012345"[i % 32]);
+        } else {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            base_data.push((s >> 40) as u8);
+        }
+    }
+
+    for &sz in &[
+        0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 255, 1024, 4096, 65537,
+    ] {
+        let guarded_in = GuardBuf::new(&base_data[..sz]);
+        for &lvl in &[0, 1, 3, 5, 9, 12, 16, 19] {
+            let z = compress(guarded_in.as_slice(), lvl);
+            let guarded_z = GuardBuf::new(&z);
+            let dec = decompress(guarded_z.as_slice(), sz)
+                .unwrap_or_else(|e| panic!("guard decode failed sz={sz} L{lvl}: {e:?}"));
+            assert_eq!(dec, guarded_in.as_slice(), "guard mismatch sz={sz} L{lvl}");
+        }
+    }
+}

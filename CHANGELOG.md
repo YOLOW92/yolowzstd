@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-01
+
+- **Hardware-accelerated SIMD / BMI2 / inline-asm kernels (`#![deny(unsafe_op_in_unsafe_fn)]`, zero runtime dependencies)**:
+  - Lifted `#![forbid(unsafe_code)]` in favor of audited `#![deny(unsafe_op_in_unsafe_fn)]` with `// SAFETY:` invariants on every `unsafe` block, runtime CPU feature dispatch (`src/hw.rs` for x86-64 AVX2 / BMI1 / BMI2 / SSSE3 / SSE2 and AArch64 NEON), and bit-exact portable scalar fallbacks.
+  - **Zero-spill 13-GPR inline-asm Huffman decoder (`src/huff_bmi2.rs`, `src/huff.rs`)**: implemented register-locked 4-way 11-bit (`decode_4x1_bmi2`, 20 B/iter), 4-way 12-bit dual-symbol (`decode_4x2_bmi2`, 16–32 B/iter with dual-32-bit bit-offset packing), and 1-way (`decode_1x1_bmi2`) BMI2 kernels with zero stack spills and zero store-to-load forwarding stalls across iterations, plus uninitialized direct output writes and 4-pair batch FSE weight decoding.
+  - **SWAR + BMI2 sequence batch decoder & 32 B AVX2 execution loop (`src/dec/seq.rs`, `src/dec/tables.rs`)**: packed `SCell` metadata for single-addition SWAR `tn + te` sum, `_bzhi_u64` mask-free extraction, unified 32 B `vmovdqu` literal/match fast path with inlined long wildcopy and SSSE3 `vpshufb` short-offset expansion (`1..15`), and hybrid branch/branchless repeat-offset state machine.
+  - **Zero-zeroing decompression & persistent worker pool (`src/pool.rs`, `src/mt.rs`, `src/dec/block.rs`, `src/dec/mod.rs`)**: eliminated per-block and multi-frame output `memset(0)` via direct uninitialized pointer writes + final `set_len`; added a 64 B cache-line-aligned zero-dependency persistent thread pool using Karlin et al. (1994) ski-rental spin-then-park scheduling, `SeqCst` lost-wakeup-free handshakes, panic-safe `WaitGuard`, and deadlock-free `std::thread::scope` fallback under concurrent contention.
+  - **Zero-copy entropy encoding & AVX2/BMI2 matchers (`src/henc.rs`, `src/enc/seq_enc.rs`, `src/enc/mod.rs`, `src/lz/`, `src/row.rs`, `src/chain.rs`, `src/opt/`)**:
+    - 4-way split 8 B byte histogram, `O(n)` rank-bucket canonical codegen, active-symbol KKT index list, zero-copy direct bitstream writes with BMI2 `shlx`/`shrx`/`_bzhi_u32`, and in-place block header backpatching (eliminating intermediate `body`/`sbuf`/`seq_buf` copies).
+    - Raw-pointer Fast / DoubleFast matchers with safe 16 B literal wildcopy, AVX2 32 B `mlen_ptr`, single-load dual-position 5-gram probing at L1, and zero-source-load `rep[0]` probing at L3.
+    - **Cache-line co-located SIMD RowHash (`src/row.rs`)**: `Row12` (64 B single cache line, SSE2/NEON) and `Row24` (128 B dual cache line, AVX2 24-way `vpcmpeqb`/`vpmovmskb`) + `PREFETCHT0` software prefetching, collapsing per-byte cache-line transactions from 3–4 down to 1.
+    - **L1d-resident SoA optimal parser & BT4 prefetch (`src/opt/mod.rs`, `src/opt/bt.rs`, `src/chain.rs`)**: split 32 B AoS `OptNode` into L1d-resident `dp_cost: Vec<u32>` (18.4 KiB) + cold `dp_meta` (8× lower DP clear traffic) with BST child-slot `PREFETCHT0`.
+    - 2× unrolled 64 B XXH64 (`src/xxh.rs`), 64-bit `FwdBits` refill (`src/bits.rs`), and AVX2/NEON `is_all_byte_fast`.
+- **Benchmarks (Silesia 211.9 MB, Intel i7-10700 8C/16T, `rustc 1.99.0`)**:
+  - Single-core decode: L3 **`1,110.7 MB/s`** (`+22.5%` over `0.2.0`, overtaking `zstd-pure-rs` and `structured-zstd`), L19 **`1,068.3 MB/s`** (`+26.8%`, **87.8%** of C `libzstd`).
+  - Single-core encode: L1 **`312.1 MB/s @ 2.92x`** (`+9.9%`, higher ratio than C `libzstd` `2.89x`), L3 **`218.4 MB/s @ 3.15x`** (`+4.3%`, `+0.02x`), L9 **`52.6 MB/s @ 3.52x`** (`+25.8%`, overtaking `zstd-pure-rs`).
+  - Short payloads (1 KiB / 4 KiB / 64 KiB): decode **`526.1 / 656.8 / 841.8 MB/s`** (`+23.5%–26.9%`), encode **`119.0 / 122.2 / 128.3 MB/s`** (`+1.8%–21.0%`), 64 B **`3,030.7 / 138.1 MB/s`** (**1.55× / 2.13×** C `libzstd`).
+  - Multi-core encode (`auto` / peak): L1 **`1,954.6 / 2,033.7 MB/s`** (`+18.0%`, beating C `libzstd` 8t/16t), L3 **`960.3 / 1,069.1 MB/s`** (`+20.0%`, **2.72×** C `libzstd`), L9 **`263.1 / 267.4 MB/s`** (`+44.2%`, **3.04×** C `libzstd`).
+  - Multi-core parallel decode (`auto`): **`6,440.9 MB/s`** (L1), **`5,482.9 MB/s`** (L3), **`6,779.2 MB/s`** (L9, **5.69×** single-thread C `libzstd`).
+- **Safety verification**: expanded test suite to 57 tests including Linux `PROT_NONE` guard-page zero-overread tests across 20 edge sizes × 8 levels, 6-thread concurrent pool contention tests, SIMD-vs-scalar tag-mask/mlen/overlap-copy equivalence tests, and XXH64 vector boundary tests.
+
 ## 0.2.0 - 2026-11-27
 
 - **Modular architecture split (`src/dec/`, `src/enc/`, `src/lz/`, `src/opt/`, `src/entropy.rs`)**: refactored all monolithic source files into focused submodules (all 23 source files `<= 767` lines) while preserving `#![forbid(unsafe_code)]`, zero runtime dependencies, and full public API compatibility.

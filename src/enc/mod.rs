@@ -99,13 +99,7 @@ fn rle_block(out: &mut Vec<u8>, len: usize, val: u8, last: bool) {
 
 #[inline]
 fn is_all_byte(b: &[u8]) -> Option<u8> {
-    let first = *b.first()?;
-    let probe = b.len().min(64);
-    if b[..probe].iter().all(|&x| x == first) && b[probe..].iter().all(|&x| x == first) {
-        Some(first)
-    } else {
-        None
-    }
+    crate::hw::is_all_byte_fast(b)
 }
 
 /// 编码帧头：依据 `data_len` 选择最紧凑的 1/2/4/8 字节内容长度及可选窗口描述。
@@ -158,7 +152,6 @@ pub(crate) struct EncCore {
     chain_idle: u8,
     seqs: Vec<Seq>,
     lits: Vec<u8>,
-    body: Vec<u8>,
     huff: HuffScratch,
     seq_sc: SeqScratch,
 }
@@ -176,7 +169,6 @@ impl EncCore {
             chain_idle: 0,
             seqs: Vec::with_capacity(4096),
             lits: Vec::with_capacity(32 * 1024),
-            body: Vec::with_capacity(64 * 1024),
             huff: HuffScratch::new(),
             seq_sc: SeqScratch::new(),
         }
@@ -195,8 +187,6 @@ impl EncCore {
         self.seqs.shrink_to_fit();
         self.lits.clear();
         self.lits.shrink_to_fit();
-        self.body.clear();
-        self.body.shrink_to_fit();
         self.seq_sc.shrink_to_fit();
     }
 
@@ -339,30 +329,27 @@ impl EncCore {
         let mut row_cfg = None;
         let mut opt_cfg = None;
         let mut fast_cfg = FastCfg::for_level(level);
-        if level == 3 && (data.len() > BLOCK || data.len() < 128) {
-            fast_cfg.min_match = 5;
-        }
         let mut chain_cfg = None;
         if let Some(ref b) = budget {
             if level < 5 {
                 use_fast = true;
                 self.tick_idle_engines(false, false, false);
+                let data_bits = usize::BITS - 1 - data.len().max(1).leading_zeros();
+                let use_tagged = b.tagged;
                 let active_bits = match level {
                     ..=1 => b.hash_bits.clamp(1, 15),
-                    3 if data.len() > BLOCK => {
-                        16u32.min(usize::BITS - 1 - data.len().leading_zeros())
-                    }
+                    3 if data.len() > BLOCK => 16u32.min(data_bits.max(1)),
                     _ => b.hash_bits.max(1),
                 };
                 let fast_win = win_limit;
                 let reuse_ok = self
                     .fast
                     .as_ref()
-                    .is_some_and(|(_, t, w)| *t == b.tagged && *w == wide);
+                    .is_some_and(|(_, t, w)| *t == use_tagged && *w == wide);
                 if !reuse_ok {
                     self.fast = Some((
-                        FastMode::new(fast_cfg.dual, active_bits, b.tagged, wide),
-                        b.tagged,
+                        FastMode::new(fast_cfg.dual, active_bits, use_tagged, wide),
+                        use_tagged,
                         wide,
                     ));
                 }
@@ -435,7 +422,6 @@ impl EncCore {
 
             self.seqs.clear();
             self.lits.clear();
-            self.body.clear();
             let saved_rep = rep;
             let anchor = if use_fast {
                 let (ref mut f, _, _) = *self.fast.as_mut().expect("fast init");
@@ -490,41 +476,47 @@ impl EncCore {
             };
             self.lits.extend_from_slice(&data[anchor..end]);
 
-            write_literals_into(&self.lits, &mut self.body, &mut self.huff, true, level <= 1);
+            // 零拷贝原位直写 `out`：先占位 3 字节块头，压缩净赚则回填块头，否则截断退回 Raw 块。
+            let hdr_pos = out.len();
+            out.extend_from_slice(&[0u8; 3]);
+            write_literals_into(&self.lits, out, &mut self.huff, true, level <= 1);
 
             let seq_modes = if self.seqs.is_empty() {
-                self.body.push(0);
+                out.push(0);
                 None
             } else {
                 let n = self.seqs.len();
                 if n < 128 {
-                    self.body.push(n as u8);
+                    out.push(n as u8);
                 } else if n < 0x7F00 {
-                    self.body.push((n >> 8) as u8 + 128);
-                    self.body.push(n as u8);
+                    out.push((n >> 8) as u8 + 128);
+                    out.push(n as u8);
                 } else {
-                    self.body.push(255);
-                    self.body
-                        .extend_from_slice(&((n - 0x7F00) as u16).to_le_bytes());
+                    out.push(255);
+                    out.extend_from_slice(&((n - 0x7F00) as u16).to_le_bytes());
                 }
-                let seq_hdr_pos = self.body.len();
+                let seq_hdr_pos = out.len();
                 write_seqs_into(
                     &self.seqs,
                     pre.expect("positive level"),
                     &mut self.seq_sc,
                     level <= 1,
-                    &mut self.body,
+                    out,
                 );
-                Some(self.body[seq_hdr_pos])
+                Some(out[seq_hdr_pos])
             };
 
-            if self.body.len() >= blk.len() {
+            let body_len = out.len() - (hdr_pos + 3);
+            if body_len >= blk.len() {
+                out.truncate(hdr_pos);
                 rep = saved_rep;
                 raw_block(out, blk, last);
             } else {
-                let h = ((self.body.len() << 3) as u32) | 4 | (last as u32);
-                out.extend_from_slice(&h.to_le_bytes()[..3]);
-                out.extend_from_slice(&self.body);
+                let h = ((body_len << 3) as u32) | 4 | (last as u32);
+                let hb = h.to_le_bytes();
+                out[hdr_pos] = hb[0];
+                out[hdr_pos + 1] = hb[1];
+                out[hdr_pos + 2] = hb[2];
                 self.huff.commit_block();
                 if let Some(modes) = seq_modes {
                     commit_seq_tables(&mut self.seq_sc, modes);

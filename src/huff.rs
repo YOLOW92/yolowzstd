@@ -1,4 +1,4 @@
-//! Huffman 字面量：零分配权重解析、11 位单/双符号展开解码表、4 路/单路 64 位批处理解码。
+//! Huffman 字面量：零分配权重解析、11 位单/12 位双符号展开解码表、x86-64 BMI2 与标量 4 路/单路解码。
 use crate::bits::{RevBits, RevCursor};
 use crate::fse;
 use crate::{Error, Result};
@@ -7,7 +7,7 @@ use crate::{Error, Result};
 pub(crate) struct HuffTable {
     pub entries: [u16; 2048],
     /// 2 符号 12 位展开表（16 KiB，按需延迟构建；每次 64 位装载 4 查表 = 4..=8 字节）：
-    /// `bits 0..8 = sym0`, `bits 8..16 = sym1`, `bits 16..20 = total_nb (1..=12)`, `bit 24 = (count - 1)`。
+    /// `bits 0..8 = sym0`, `bits 8..16 = sym1`, `bits 16..20 = total_nb (1..=12)`, `bits 24..26 = count (1 or 2)`。
     pub pair_entries: [u32; 4096],
     pub pair_ready: bool,
     /// 按树结构精确计算的 P(l0+l1 <= 12) 收益判定。
@@ -27,25 +27,41 @@ impl Default for HuffTable {
 
 impl HuffTable {
     /// 按需构造 12 位 2 符号查找表（每棵新树最多构造一次，Repeat 块零重建）。
+    /// 按 11 位基表步进（2048 次外循环），将 `entries` 访存减半并消除所有边界检查。
     #[inline(never)]
     fn ensure_pair_table(&mut self) {
         if self.pair_ready {
             return;
         }
-        let entries = &self.entries;
-        let pair = &mut self.pair_entries;
-        for idx in 0..4096usize {
-            let e0 = entries[idx >> 1];
-            let s0 = (e0 >> 8) as u32;
-            let l0 = (e0 & 15) as u32;
-            let e1 = entries[((idx << l0) & 4095) >> 1];
-            let l1 = (e1 & 15) as u32;
-            let sum = l0 + l1;
-            pair[idx] = if sum <= 12 {
-                s0 | (((e1 >> 8) as u32) << 8) | (sum << 16) | (1 << 24)
-            } else {
-                s0 | (l0 << 16)
-            };
+        let entries = self.entries.as_ptr();
+        let pair = self.pair_entries.as_mut_ptr();
+        // SAFETY: `entries` 长度 2048，`pair` 长度 4096；`k < 2048` 时 `2*k + 1 < 4096` 且 `((idx << l0) & 4095) >> 1 < 2048`。
+        unsafe {
+            for k in 0..2048usize {
+                let e0 = *entries.add(k);
+                let s0 = (e0 >> 8) as u32;
+                let l0 = (e0 & 15) as u32;
+                let idx0 = k << 1;
+                let idx1 = idx0 | 1;
+
+                let e1_0 = *entries.add(((idx0 << l0) & 4095) >> 1);
+                let l1_0 = (e1_0 & 15) as u32;
+                let sum0 = l0 + l1_0;
+                *pair.add(idx0) = if sum0 <= 12 {
+                    s0 | (((e1_0 >> 8) as u32) << 8) | (sum0 << 16) | (2 << 24)
+                } else {
+                    s0 | (l0 << 16) | (1 << 24)
+                };
+
+                let e1_1 = *entries.add(((idx1 << l0) & 4095) >> 1);
+                let l1_1 = (e1_1 & 15) as u32;
+                let sum1 = l0 + l1_1;
+                *pair.add(idx1) = if sum1 <= 12 {
+                    s0 | (((e1_1 >> 8) as u32) << 8) | (sum1 << 16) | (2 << 24)
+                } else {
+                    s0 | (l0 << 16) | (1 << 24)
+                };
+            }
         }
         self.pair_ready = true;
     }
@@ -77,6 +93,24 @@ fn read_weights_into(data: &[u8], weights: &mut [u8; 256]) -> Result<(usize, u32
         let mut r = RevBits::new(body.get(off..).ok_or(Error::Corrupt("huffman fse"))?)?;
         let mut s1 = r.read(al) as usize;
         let mut s2 = r.read(al) as usize;
+        // 快速路径：权重 FSE `al <= 6`，每对状态最多读 12 位，一次 `refill_wide` 可连续解 4 对（最多 48 位 <= 56 位）。
+        while r.remaining() >= 48 && n + 8 <= 255 {
+            r.refill_wide();
+            for _ in 0..4 {
+                // SAFETY: `s1 & 63 < 64`、`s2 & 63 < 64` 且 `n + 2 <= 255`。
+                unsafe {
+                    let c1 = *cells.get_unchecked(s1 & 63);
+                    *weights.get_unchecked_mut(n) = c1.sym;
+                    n += 1;
+                    s1 = c1.base as usize + r.read_wide(c1.nb as u32) as usize;
+
+                    let c2 = *cells.get_unchecked(s2 & 63);
+                    *weights.get_unchecked_mut(n) = c2.sym;
+                    n += 1;
+                    s2 = c2.base as usize + r.read_wide(c2.nb as u32) as usize;
+                }
+            }
+        }
         loop {
             if n > 255 {
                 return Err(Error::Corrupt("too many huffman weights"));
@@ -173,7 +207,13 @@ pub(crate) fn read_tree_into(data: &[u8], table: &mut HuffTable) -> Result<usize
             let len = 1usize << (11 - nb as usize);
             len_mass[nb as usize] += len as u64;
             let p = rank_pos[wu];
-            entries[p..p + len].fill(val);
+            // SAFETY: Kraft 和经 `read_weights_into` 严格验证为 `1 << max_bits`，因此 `p + len <= 2048`。
+            unsafe {
+                let dst = entries.as_mut_ptr().add(p);
+                for k in 0..len {
+                    *dst.add(k) = val;
+                }
+            }
             rank_pos[wu] = p + len;
         }
     }
@@ -189,17 +229,30 @@ pub(crate) fn read_tree_into(data: &[u8], table: &mut HuffTable) -> Result<usize
         pair_hit_num += m1 * cum[max_l2];
     }
     table.pair_ready = false;
-    // 精确双符号命中率 P(l1 + l2 <= 12) >= 45% 时启用 12 位双符号表。
-    table.pair_worth = pair_hit_num >= ((2048u64 * 2048 * 45) / 100);
+    // 精确双符号命中率 P(l1 + l2 <= 12) >= 42% 时启用 12 位双符号表。
+    table.pair_worth = pair_hit_num >= ((2048u64 * 2048 * 42) / 100);
     Ok(used)
 }
 
+/// 完成单路流尾部解码，写入 `out_ptr..out_ptr + tail_len`（允许目标未初始化）。
+///
+/// # Safety
+/// `out_ptr` 指向至少 `tail_len` 字节的可写内存。
 #[inline(always)]
-fn finish_stream(entries: &[u16; 2048], r: &mut RevBits<'_>, tail: &mut [u8]) -> Result<()> {
-    for o in tail {
-        let e = entries[(r.peek(11) as usize) & 2047];
-        r.skip((e & 15) as u32);
-        *o = (e >> 8) as u8;
+unsafe fn finish_stream_ptr(
+    entries: &[u16; 2048],
+    r: &mut RevBits<'_>,
+    out_ptr: *mut u8,
+    tail_len: usize,
+) -> Result<()> {
+    let tbl = entries.as_ptr();
+    // SAFETY: `r.peek(11) & 2047 < 2048` 且 `i < tail_len`。
+    unsafe {
+        for i in 0..tail_len {
+            let e = *tbl.add((r.peek(11) as usize) & 2047);
+            r.skip((e & 15) as u32);
+            *out_ptr.add(i) = (e >> 8) as u8;
+        }
     }
     if r.remaining() != 0 {
         return Err(Error::Corrupt("huffman stream length"));
@@ -207,42 +260,64 @@ fn finish_stream(entries: &[u16; 2048], r: &mut RevBits<'_>, tail: &mut [u8]) ->
     Ok(())
 }
 
-fn decode_single_stream(entries: &[u16; 2048], data: &[u8], out: &mut [u8]) -> Result<()> {
+/// # Safety
+/// `out_ptr` 指向至少 `out_len` 字节的可写内存。
+unsafe fn decode_single_stream_ptr(
+    entries: &[u16; 2048],
+    data: &[u8],
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> Result<()> {
     let mut cur = RevCursor::new(data)?;
     let data = &data[..cur.cur.min(data.len())];
-    let (chunks, _) = out.as_chunks_mut::<5>();
-    let mut done_chunks = 0usize;
-    for chunk in chunks {
-        if cur.cur < 8 {
-            break;
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::has_bmi2() {
+        // SAFETY: 已检测 `bmi2` 且 `out_ptr` 有 `out_len` 字节可写。
+        let (done, rem_cur, rem_bo) = unsafe {
+            crate::huff_bmi2::decode_1x1_bmi2(entries, data, cur.cur, cur.bit_off, out_ptr, out_len)
+        };
+        let mut r = RevCursor {
+            cur: rem_cur,
+            bit_off: rem_bo,
         }
-        let mut b = cur.load_msb(data);
-        let e0 = entries[(b >> 53) as usize];
-        let l0 = (e0 & 15) as u32;
-        b <<= l0;
-        let e1 = entries[(b >> 53) as usize];
-        let l1 = (e1 & 15) as u32;
-        b <<= l1;
-        let e2 = entries[(b >> 53) as usize];
-        let l2 = (e2 & 15) as u32;
-        b <<= l2;
-        let e3 = entries[(b >> 53) as usize];
-        let l3 = (e3 & 15) as u32;
-        b <<= l3;
-        let e4 = entries[(b >> 53) as usize];
-        let l4 = (e4 & 15) as u32;
-        cur.advance(l0 + l1 + l2 + l3 + l4);
-        *chunk = [
-            (e0 >> 8) as u8,
-            (e1 >> 8) as u8,
-            (e2 >> 8) as u8,
-            (e3 >> 8) as u8,
-            (e4 >> 8) as u8,
-        ];
-        done_chunks += 1;
+        .into_rev(data);
+        return unsafe { finish_stream_ptr(entries, &mut r, out_ptr.add(done), out_len - done) };
     }
+    let chunks = out_len / 5;
+    let mut done_chunks = 0usize;
+    let tbl = entries.as_ptr();
+    // SAFETY: `cur.cur >= 8` 且 `done_chunks * 5 + 5 <= out_len`。
+    unsafe {
+        while done_chunks < chunks && cur.cur >= 8 {
+            let mut b = cur.load_msb(data);
+            let e0 = *tbl.add((b >> 53) as usize);
+            let l0 = (e0 & 15) as u32;
+            b <<= l0;
+            let e1 = *tbl.add((b >> 53) as usize);
+            let l1 = (e1 & 15) as u32;
+            b <<= l1;
+            let e2 = *tbl.add((b >> 53) as usize);
+            let l2 = (e2 & 15) as u32;
+            b <<= l2;
+            let e3 = *tbl.add((b >> 53) as usize);
+            let l3 = (e3 & 15) as u32;
+            b <<= l3;
+            let e4 = *tbl.add((b >> 53) as usize);
+            let l4 = (e4 & 15) as u32;
+            cur.advance(l0 + l1 + l2 + l3 + l4);
+            let op = out_ptr.add(done_chunks * 5);
+            *op = (e0 >> 8) as u8;
+            *op.add(1) = (e1 >> 8) as u8;
+            *op.add(2) = (e2 >> 8) as u8;
+            *op.add(3) = (e3 >> 8) as u8;
+            *op.add(4) = (e4 >> 8) as u8;
+            done_chunks += 1;
+        }
+    }
+    let done = done_chunks * 5;
     let mut r = cur.into_rev(data);
-    finish_stream(entries, &mut r, &mut out[done_chunks * 5..])
+    // SAFETY: `done <= out_len`。
+    unsafe { finish_stream_ptr(entries, &mut r, out_ptr.add(done), out_len - done) }
 }
 
 fn stream_parts(data: &[u8], n: usize) -> Result<([&[u8]; 4], usize)> {
@@ -267,15 +342,18 @@ fn stream_parts(data: &[u8], n: usize) -> Result<([&[u8]; 4], usize)> {
     Ok((parts, seg))
 }
 
-/// 4 路交错 12 位双符号解码内核（每轮 4 查表 = 最多 48 bit <= 57 bit，输出 4..=8 字节/流，
-/// 以显式长度检查 + 8 字节收尾切片 + 单次 16 位写回消除热循环边界检查与 Option 空指针分支）。
+/// 标量 4 路 12 位双符号回退内核（无 BMI2 架构使用）。
+///
+/// # Safety
+/// `out_ptr` 指向至少 `out_len` 字节的可写内存；`seg * 3 <= out_len`。
 #[inline(never)]
-fn decode_4x2(
+unsafe fn decode_4x2_scalar_ptr(
     pair: &[u32; 4096],
     entries: &[u16; 2048],
     parts: [&[u8]; 4],
     seg: usize,
-    out: &mut [u8],
+    out_ptr: *mut u8,
+    out_len: usize,
 ) -> Result<()> {
     let (ca, cb, cc, cd) = (
         RevCursor::new(parts[0])?,
@@ -283,169 +361,245 @@ fn decode_4x2(
         RevCursor::new(parts[2])?,
         RevCursor::new(parts[3])?,
     );
-    let mut pa = &parts[0][..ca.cur.min(parts[0].len())];
-    let mut pb = &parts[1][..cb.cur.min(parts[1].len())];
-    let mut pc = &parts[2][..cc.cur.min(parts[2].len())];
-    let mut pd = &parts[3][..cd.cur.min(parts[3].len())];
-    let (mut boa, mut bob, mut boc, mut bod) = (
+    let mut curs = [
+        ca.cur.min(parts[0].len()),
+        cb.cur.min(parts[1].len()),
+        cc.cur.min(parts[2].len()),
+        cd.cur.min(parts[3].len()),
+    ];
+    let mut bos = [
         ca.bit_off & 7,
         cb.bit_off & 7,
         cc.bit_off & 7,
         cd.bit_off & 7,
-    );
+    ];
+    let od_len = out_len - seg * 3;
+    // SAFETY: `seg * 3 + od_len == out_len`，4 段输出指针互不重叠。
+    let out_ptrs = unsafe {
+        [
+            out_ptr,
+            out_ptr.add(seg),
+            out_ptr.add(seg * 2),
+            out_ptr.add(seg * 3),
+        ]
+    };
+    let out_lens = [seg, seg, seg, od_len];
 
-    let (mut oa, rest) = out.split_at_mut(seg);
-    let (mut ob, rest) = rest.split_at_mut(seg);
-    let (mut oc, mut od) = rest.split_at_mut(seg);
-
-    macro_rules! pair_step4 {
-        ($ba:ident, $bb:ident, $bc:ident, $bd:ident,
-         $ta:ident, $tb:ident, $tc:ident, $td:ident,
-         $wa:ident, $wb:ident, $wc:ident, $wd:ident,
-         $ia:ident, $ib:ident, $ic:ident, $id:ident) => {{
-            let ea = pair[($ba >> 52) as usize];
-            let eb = pair[($bb >> 52) as usize];
-            let ec = pair[($bc >> 52) as usize];
-            let ed = pair[($bd >> 52) as usize];
-
-            let na = (ea >> 16) & 15;
-            let nb = (eb >> 16) & 15;
-            let nc = (ec >> 16) & 15;
-            let nd = (ed >> 16) & 15;
-
-            $ba <<= na;
-            $bb <<= nb;
-            $bc <<= nc;
-            $bd <<= nd;
-            $ta += na;
-            $tb += nb;
-            $tc += nc;
-            $td += nd;
-
-            $wa[$ia..$ia + 2].copy_from_slice(&(ea as u16).to_le_bytes());
-            $ia += 1 + ((ea >> 24) & 1) as usize;
-            $wb[$ib..$ib + 2].copy_from_slice(&(eb as u16).to_le_bytes());
-            $ib += 1 + ((eb >> 24) & 1) as usize;
-            $wc[$ic..$ic + 2].copy_from_slice(&(ec as u16).to_le_bytes());
-            $ic += 1 + ((ec >> 24) & 1) as usize;
-            $wd[$id..$id + 2].copy_from_slice(&(ed as u16).to_le_bytes());
-            $id += 1 + ((ed >> 24) & 1) as usize;
-        }};
-    }
-
-    while pa.len() >= 8
-        && pb.len() >= 8
-        && pc.len() >= 8
-        && pd.len() >= 8
-        && oa.len() >= 8
-        && ob.len() >= 8
-        && oc.len() >= 8
-        && od.len() >= 8
-    {
-        let ca8: [u8; 8] = pa[pa.len() - 8..].try_into().unwrap();
-        let cb8: [u8; 8] = pb[pb.len() - 8..].try_into().unwrap();
-        let cc8: [u8; 8] = pc[pc.len() - 8..].try_into().unwrap();
-        let cd8: [u8; 8] = pd[pd.len() - 8..].try_into().unwrap();
-        let mut ba = u64::from_le_bytes(ca8) << boa;
-        let mut bb = u64::from_le_bytes(cb8) << bob;
-        let mut bc = u64::from_le_bytes(cc8) << boc;
-        let mut bd = u64::from_le_bytes(cd8) << bod;
-        let (mut ta, mut tb, mut tc, mut td) = (0u32, 0u32, 0u32, 0u32);
-        let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
-        let wa = &mut oa[..8];
-        let wb = &mut ob[..8];
-        let wc = &mut oc[..8];
-        let wd = &mut od[..8];
-
-        pair_step4!(
-            ba, bb, bc, bd, ta, tb, tc, td, wa, wb, wc, wd, ia, ib, ic, id
-        );
-        pair_step4!(
-            ba, bb, bc, bd, ta, tb, tc, td, wa, wb, wc, wd, ia, ib, ic, id
-        );
-        pair_step4!(
-            ba, bb, bc, bd, ta, tb, tc, td, wa, wb, wc, wd, ia, ib, ic, id
-        );
-        // 第 4 步免移位 ba..bd
+    let mut written = [0usize; 4];
+    let tbl = pair.as_ptr();
+    // SAFETY: 循环确保每路至少 8 字节输入与 8 字节输出余量。
+    unsafe {
+        while curs[0] >= 8
+            && curs[1] >= 8
+            && curs[2] >= 8
+            && curs[3] >= 8
+            && out_lens[0] - written[0] >= 8
+            && out_lens[1] - written[1] >= 8
+            && out_lens[2] - written[2] >= 8
+            && out_lens[3] - written[3] >= 8
         {
-            let ea = pair[(ba >> 52) as usize];
-            let eb = pair[(bb >> 52) as usize];
-            let ec = pair[(bc >> 52) as usize];
-            let ed = pair[(bd >> 52) as usize];
-            ta += (ea >> 16) & 15;
-            tb += (eb >> 16) & 15;
-            tc += (ec >> 16) & 15;
-            td += (ed >> 16) & 15;
-            wa[ia..ia + 2].copy_from_slice(&(ea as u16).to_le_bytes());
-            ia += 1 + ((ea >> 24) & 1) as usize;
-            wb[ib..ib + 2].copy_from_slice(&(eb as u16).to_le_bytes());
-            ib += 1 + ((eb >> 24) & 1) as usize;
-            wc[ic..ic + 2].copy_from_slice(&(ec as u16).to_le_bytes());
-            ic += 1 + ((ec >> 24) & 1) as usize;
-            wd[id..id + 2].copy_from_slice(&(ed as u16).to_le_bytes());
-            id += 1 + ((ed >> 24) & 1) as usize;
+            let mut ba = (parts[0].as_ptr().add(curs[0] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[0];
+            let mut bb = (parts[1].as_ptr().add(curs[1] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[1];
+            let mut bc = (parts[2].as_ptr().add(curs[2] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[2];
+            let mut bd = (parts[3].as_ptr().add(curs[3] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[3];
+            let (mut ta, mut tb, mut tc, mut td) = (bos[0], bos[1], bos[2], bos[3]);
+            let (mut oa, mut ob, mut oc, mut od) = (
+                out_ptrs[0].add(written[0]),
+                out_ptrs[1].add(written[1]),
+                out_ptrs[2].add(written[2]),
+                out_ptrs[3].add(written[3]),
+            );
+
+            for step in 0..4 {
+                let ea = *tbl.add((ba >> 52) as usize);
+                let eb = *tbl.add((bb >> 52) as usize);
+                let ec = *tbl.add((bc >> 52) as usize);
+                let ed = *tbl.add((bd >> 52) as usize);
+                (oa as *mut u16).write_unaligned((ea as u16).to_le());
+                (ob as *mut u16).write_unaligned((eb as u16).to_le());
+                (oc as *mut u16).write_unaligned((ec as u16).to_le());
+                (od as *mut u16).write_unaligned((ed as u16).to_le());
+                let ma = ea >> 16;
+                let mb = eb >> 16;
+                let mc = ec >> 16;
+                let md = ed >> 16;
+                if step < 3 {
+                    ba <<= ma & 15;
+                    bb <<= mb & 15;
+                    bc <<= mc & 15;
+                    bd <<= md & 15;
+                }
+                ta = ta.wrapping_add(ma);
+                tb = tb.wrapping_add(mb);
+                tc = tc.wrapping_add(mc);
+                td = td.wrapping_add(md);
+                oa = oa.add((ma >> 8) as usize);
+                ob = ob.add((mb >> 8) as usize);
+                oc = oc.add((mc >> 8) as usize);
+                od = od.add((md >> 8) as usize);
+            }
+            written[0] = oa as usize - out_ptrs[0] as usize;
+            written[1] = ob as usize - out_ptrs[1] as usize;
+            written[2] = oc as usize - out_ptrs[2] as usize;
+            written[3] = od as usize - out_ptrs[3] as usize;
+            let tota = ta & 63;
+            let totb = tb & 63;
+            let totc = tc & 63;
+            let totd = td & 63;
+            curs[0] -= (tota >> 3) as usize;
+            curs[1] -= (totb >> 3) as usize;
+            curs[2] -= (totc >> 3) as usize;
+            curs[3] -= (totd >> 3) as usize;
+            bos = [tota & 7, totb & 7, totc & 7, totd & 7];
         }
-
-        let tota = boa + ta;
-        let totb = bob + tb;
-        let totc = boc + tc;
-        let totd = bod + td;
-        pa = &pa[..pa.len() - ((tota >> 3) & 7) as usize];
-        pb = &pb[..pb.len() - ((totb >> 3) & 7) as usize];
-        pc = &pc[..pc.len() - ((totc >> 3) & 7) as usize];
-        pd = &pd[..pd.len() - ((totd >> 3) & 7) as usize];
-        boa = tota & 7;
-        bob = totb & 7;
-        boc = totc & 7;
-        bod = totd & 7;
-        oa = &mut oa[ia..];
-        ob = &mut ob[ib..];
-        oc = &mut oc[ic..];
-        od = &mut od[id..];
     }
 
-    let mut ra = RevCursor {
-        cur: pa.len(),
-        bit_off: boa,
+    for k in 0..4 {
+        let mut r = RevCursor {
+            cur: curs[k],
+            bit_off: bos[k],
+        }
+        .into_rev(&parts[k][..curs[k]]);
+        // SAFETY: `written[k] <= out_lens[k]`。
+        unsafe {
+            finish_stream_ptr(
+                entries,
+                &mut r,
+                out_ptrs[k].add(written[k]),
+                out_lens[k] - written[k],
+            )?;
+        }
     }
-    .into_rev(pa);
-    let mut rb = RevCursor {
-        cur: pb.len(),
-        bit_off: bob,
-    }
-    .into_rev(pb);
-    let mut rc = RevCursor {
-        cur: pc.len(),
-        bit_off: boc,
-    }
-    .into_rev(pc);
-    let mut rd = RevCursor {
-        cur: pd.len(),
-        bit_off: bod,
-    }
-    .into_rev(pd);
-    finish_stream(entries, &mut ra, oa)?;
-    finish_stream(entries, &mut rb, ob)?;
-    finish_stream(entries, &mut rc, oc)?;
-    finish_stream(entries, &mut rd, od)?;
     Ok(())
 }
 
-pub(crate) fn decode_into(
+/// 解码 Huffman 字面量直接写入未初始化输出指针 `out_ptr[..out_len]`。
+///
+/// # Safety
+/// `out_ptr` 指向至少 `out_len` 字节的可写内存；返回 `Ok(())` 后 `[out_ptr, out_ptr + out_len)` 已全部初始化。
+pub(crate) unsafe fn decode_into_ptr(
     t: &mut HuffTable,
     data: &[u8],
     four: bool,
-    out: &mut [u8],
+    out_ptr: *mut u8,
+    out_len: usize,
 ) -> Result<()> {
     if !four {
-        return decode_single_stream(&t.entries, data, out);
+        // SAFETY: 调用方保证 `out_ptr..out_ptr + out_len` 可写。
+        return unsafe { decode_single_stream_ptr(&t.entries, data, out_ptr, out_len) };
     }
-    let out_len = out.len();
     let (parts, seg) = stream_parts(data, out_len)?;
-    if t.pair_worth && (out_len >= 4096 || t.pair_ready) {
-        t.ensure_pair_table();
-        return decode_4x2(&t.pair_entries, &t.entries, parts, seg, out);
+    let od_len = out_len - seg * 3;
+    let use_pair = t.pair_worth && (out_len >= 2048 || t.pair_ready);
+
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::has_bmi2() {
+        let (ca, cb, cc, cd) = (
+            RevCursor::new(parts[0])?,
+            RevCursor::new(parts[1])?,
+            RevCursor::new(parts[2])?,
+            RevCursor::new(parts[3])?,
+        );
+        let curs = [
+            ca.cur.min(parts[0].len()),
+            cb.cur.min(parts[1].len()),
+            cc.cur.min(parts[2].len()),
+            cd.cur.min(parts[3].len()),
+        ];
+        let bos = [
+            ca.bit_off & 7,
+            cb.bit_off & 7,
+            cc.bit_off & 7,
+            cd.bit_off & 7,
+        ];
+        // SAFETY: `seg * 3 + od_len == out_len`，四段互不重叠。
+        let out_ptrs = unsafe {
+            [
+                out_ptr,
+                out_ptr.add(seg),
+                out_ptr.add(seg * 2),
+                out_ptr.add(seg * 3),
+            ]
+        };
+        let out_lens = [seg, seg, seg, od_len];
+        if use_pair {
+            t.ensure_pair_table();
+            // SAFETY: 已检测 `bmi2`，`pair_entries` 已构造且四段输出互不重叠。
+            let (written, rem_curs, rem_bos) = unsafe {
+                crate::huff_bmi2::decode_4x2_bmi2(
+                    &t.pair_entries,
+                    parts,
+                    curs,
+                    bos,
+                    out_ptrs,
+                    out_lens,
+                )
+            };
+            for k in 0..4 {
+                let mut r = RevCursor {
+                    cur: rem_curs[k],
+                    bit_off: rem_bos[k],
+                }
+                .into_rev(&parts[k][..rem_curs[k]]);
+                // SAFETY: `written[k] <= out_lens[k]`。
+                unsafe {
+                    finish_stream_ptr(
+                        &t.entries,
+                        &mut r,
+                        out_ptrs[k].add(written[k]),
+                        out_lens[k] - written[k],
+                    )?;
+                }
+            }
+            return Ok(());
+        } else {
+            // SAFETY: 已检测 `bmi2` 且 `out_ptr..out_ptr + out_len` 可写。
+            let (done_bytes, rem_curs, rem_bos) = unsafe {
+                crate::huff_bmi2::decode_4x1_bmi2(
+                    &t.entries, parts, curs, bos, out_ptr, seg, od_len,
+                )
+            };
+            for k in 0..4 {
+                let mut r = RevCursor {
+                    cur: rem_curs[k],
+                    bit_off: rem_bos[k],
+                }
+                .into_rev(&parts[k][..rem_curs[k]]);
+                // SAFETY: `done_bytes <= od_len <= out_lens[k]`。
+                unsafe {
+                    finish_stream_ptr(
+                        &t.entries,
+                        &mut r,
+                        out_ptrs[k].add(done_bytes),
+                        out_lens[k] - done_bytes,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
     }
+
+    if use_pair {
+        t.ensure_pair_table();
+        // SAFETY: `out_ptr..out_ptr + out_len` 可写且 `seg * 3 <= out_len`。
+        return unsafe {
+            decode_4x2_scalar_ptr(&t.pair_entries, &t.entries, parts, seg, out_ptr, out_len)
+        };
+    }
+
+    // 标量 4 路 11 位回退内核
     let entries = &t.entries;
     let (ca, cb, cc, cd) = (
         RevCursor::new(parts[0])?,
@@ -453,172 +607,113 @@ pub(crate) fn decode_into(
         RevCursor::new(parts[2])?,
         RevCursor::new(parts[3])?,
     );
-    let mut pa = &parts[0][..ca.cur.min(parts[0].len())];
-    let mut pb = &parts[1][..cb.cur.min(parts[1].len())];
-    let mut pc = &parts[2][..cc.cur.min(parts[2].len())];
-    let mut pd = &parts[3][..cd.cur.min(parts[3].len())];
-    let (mut boa, mut bob, mut boc, mut bod) = (
+    let mut curs = [
+        ca.cur.min(parts[0].len()),
+        cb.cur.min(parts[1].len()),
+        cc.cur.min(parts[2].len()),
+        cd.cur.min(parts[3].len()),
+    ];
+    let mut bos = [
         ca.bit_off & 7,
         cb.bit_off & 7,
         cc.bit_off & 7,
         cd.bit_off & 7,
-    );
-
-    let (oa, rest) = out.split_at_mut(seg);
-    let (ob, rest) = rest.split_at_mut(seg);
-    let (oc, od) = rest.split_at_mut(seg);
-
-    let (oa_c, _) = oa.as_chunks_mut::<5>();
-    let (ob_c, _) = ob.as_chunks_mut::<5>();
-    let (oc_c, _) = oc.as_chunks_mut::<5>();
-    let (od_c, _) = od.as_chunks_mut::<5>();
-
+    ];
+    // SAFETY: 四段互不重叠。
+    let out_ptrs = unsafe {
+        [
+            out_ptr,
+            out_ptr.add(seg),
+            out_ptr.add(seg * 2),
+            out_ptr.add(seg * 3),
+        ]
+    };
+    let out_lens = [seg, seg, seg, od_len];
+    let chunks = od_len / 5;
     let mut done_chunks = 0usize;
-    for (((ao, bo), co), do_) in oa_c
-        .iter_mut()
-        .zip(ob_c.iter_mut())
-        .zip(oc_c.iter_mut())
-        .zip(od_c.iter_mut())
-    {
-        if pa.len() < 8 || pb.len() < 8 || pc.len() < 8 || pd.len() < 8 {
-            break;
+    let tbl = entries.as_ptr();
+    // SAFETY: 每轮确认 4 路输入各剩余 >= 8 字节且输出各剩余 >= 5 字节。
+    unsafe {
+        while done_chunks < chunks && curs[0] >= 8 && curs[1] >= 8 && curs[2] >= 8 && curs[3] >= 8 {
+            let mut ba = (parts[0].as_ptr().add(curs[0] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[0];
+            let mut bb = (parts[1].as_ptr().add(curs[1] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[1];
+            let mut bc = (parts[2].as_ptr().add(curs[2] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[2];
+            let mut bd = (parts[3].as_ptr().add(curs[3] - 8) as *const u64)
+                .read_unaligned()
+                .to_le()
+                << bos[3];
+            let (mut ta, mut tb, mut tc, mut td) = (bos[0], bos[1], bos[2], bos[3]);
+            let off_b = done_chunks * 5;
+            for k in 0..5 {
+                let ea = *tbl.add((ba >> 53) as usize) as u32;
+                let eb = *tbl.add((bb >> 53) as usize) as u32;
+                let ec = *tbl.add((bc >> 53) as usize) as u32;
+                let ed = *tbl.add((bd >> 53) as usize) as u32;
+                *out_ptrs[0].add(off_b + k) = (ea >> 8) as u8;
+                *out_ptrs[1].add(off_b + k) = (eb >> 8) as u8;
+                *out_ptrs[2].add(off_b + k) = (ec >> 8) as u8;
+                *out_ptrs[3].add(off_b + k) = (ed >> 8) as u8;
+                if k < 4 {
+                    ba <<= ea & 15;
+                    bb <<= eb & 15;
+                    bc <<= ec & 15;
+                    bd <<= ed & 15;
+                }
+                ta = ta.wrapping_add(ea);
+                tb = tb.wrapping_add(eb);
+                tc = tc.wrapping_add(ec);
+                td = td.wrapping_add(ed);
+            }
+            let tota = ta & 63;
+            let totb = tb & 63;
+            let totc = tc & 63;
+            let totd = td & 63;
+            curs[0] -= (tota >> 3) as usize;
+            curs[1] -= (totb >> 3) as usize;
+            curs[2] -= (totc >> 3) as usize;
+            curs[3] -= (totd >> 3) as usize;
+            bos = [tota & 7, totb & 7, totc & 7, totd & 7];
+            done_chunks += 1;
         }
-        let ca8: [u8; 8] = pa[pa.len() - 8..].try_into().unwrap();
-        let cb8: [u8; 8] = pb[pb.len() - 8..].try_into().unwrap();
-        let cc8: [u8; 8] = pc[pc.len() - 8..].try_into().unwrap();
-        let cd8: [u8; 8] = pd[pd.len() - 8..].try_into().unwrap();
-        let mut ba = u64::from_le_bytes(ca8) << boa;
-        let mut bb = u64::from_le_bytes(cb8) << bob;
-        let mut bc = u64::from_le_bytes(cc8) << boc;
-        let mut bd = u64::from_le_bytes(cd8) << bod;
-
-        let a0 = entries[(ba >> 53) as usize];
-        let b0 = entries[(bb >> 53) as usize];
-        let c0 = entries[(bc >> 53) as usize];
-        let d0 = entries[(bd >> 53) as usize];
-        let la0 = (a0 & 15) as u32;
-        let lb0 = (b0 & 15) as u32;
-        let lc0 = (c0 & 15) as u32;
-        let ld0 = (d0 & 15) as u32;
-        ba <<= la0;
-        bb <<= lb0;
-        bc <<= lc0;
-        bd <<= ld0;
-
-        let a1 = entries[(ba >> 53) as usize];
-        let b1 = entries[(bb >> 53) as usize];
-        let c1 = entries[(bc >> 53) as usize];
-        let d1 = entries[(bd >> 53) as usize];
-        let la1 = (a1 & 15) as u32;
-        let lb1 = (b1 & 15) as u32;
-        let lc1 = (c1 & 15) as u32;
-        let ld1 = (d1 & 15) as u32;
-        ba <<= la1;
-        bb <<= lb1;
-        bc <<= lc1;
-        bd <<= ld1;
-
-        let a2 = entries[(ba >> 53) as usize];
-        let b2 = entries[(bb >> 53) as usize];
-        let c2 = entries[(bc >> 53) as usize];
-        let d2 = entries[(bd >> 53) as usize];
-        let la2 = (a2 & 15) as u32;
-        let lb2 = (b2 & 15) as u32;
-        let lc2 = (c2 & 15) as u32;
-        let ld2 = (d2 & 15) as u32;
-        ba <<= la2;
-        bb <<= lb2;
-        bc <<= lc2;
-        bd <<= ld2;
-
-        let a3 = entries[(ba >> 53) as usize];
-        let b3 = entries[(bb >> 53) as usize];
-        let c3 = entries[(bc >> 53) as usize];
-        let d3 = entries[(bd >> 53) as usize];
-        let la3 = (a3 & 15) as u32;
-        let lb3 = (b3 & 15) as u32;
-        let lc3 = (c3 & 15) as u32;
-        let ld3 = (d3 & 15) as u32;
-        ba <<= la3;
-        bb <<= lb3;
-        bc <<= lc3;
-        bd <<= ld3;
-
-        let a4 = entries[(ba >> 53) as usize];
-        let b4 = entries[(bb >> 53) as usize];
-        let c4 = entries[(bc >> 53) as usize];
-        let d4 = entries[(bd >> 53) as usize];
-
-        let tota = boa + la0 + la1 + la2 + la3 + (a4 & 15) as u32;
-        let totb = bob + lb0 + lb1 + lb2 + lb3 + (b4 & 15) as u32;
-        let totc = boc + lc0 + lc1 + lc2 + lc3 + (c4 & 15) as u32;
-        let totd = bod + ld0 + ld1 + ld2 + ld3 + (d4 & 15) as u32;
-        pa = &pa[..pa.len() - ((tota >> 3) & 7) as usize];
-        pb = &pb[..pb.len() - ((totb >> 3) & 7) as usize];
-        pc = &pc[..pc.len() - ((totc >> 3) & 7) as usize];
-        pd = &pd[..pd.len() - ((totd >> 3) & 7) as usize];
-        boa = tota & 7;
-        bob = totb & 7;
-        boc = totc & 7;
-        bod = totd & 7;
-
-        *ao = [
-            (a0 >> 8) as u8,
-            (a1 >> 8) as u8,
-            (a2 >> 8) as u8,
-            (a3 >> 8) as u8,
-            (a4 >> 8) as u8,
-        ];
-        *bo = [
-            (b0 >> 8) as u8,
-            (b1 >> 8) as u8,
-            (b2 >> 8) as u8,
-            (b3 >> 8) as u8,
-            (b4 >> 8) as u8,
-        ];
-        *co = [
-            (c0 >> 8) as u8,
-            (c1 >> 8) as u8,
-            (c2 >> 8) as u8,
-            (c3 >> 8) as u8,
-            (c4 >> 8) as u8,
-        ];
-        *do_ = [
-            (d0 >> 8) as u8,
-            (d1 >> 8) as u8,
-            (d2 >> 8) as u8,
-            (d3 >> 8) as u8,
-            (d4 >> 8) as u8,
-        ];
-        done_chunks += 1;
     }
-
     let done_bytes = done_chunks * 5;
-    let mut ra = RevCursor {
-        cur: pa.len(),
-        bit_off: boa,
+    for k in 0..4 {
+        let mut r = RevCursor {
+            cur: curs[k],
+            bit_off: bos[k],
+        }
+        .into_rev(&parts[k][..curs[k]]);
+        // SAFETY: `done_bytes <= out_lens[k]`。
+        unsafe {
+            finish_stream_ptr(
+                entries,
+                &mut r,
+                out_ptrs[k].add(done_bytes),
+                out_lens[k] - done_bytes,
+            )?;
+        }
     }
-    .into_rev(pa);
-    let mut rb = RevCursor {
-        cur: pb.len(),
-        bit_off: bob,
-    }
-    .into_rev(pb);
-    let mut rc = RevCursor {
-        cur: pc.len(),
-        bit_off: boc,
-    }
-    .into_rev(pc);
-    let mut rd = RevCursor {
-        cur: pd.len(),
-        bit_off: bod,
-    }
-    .into_rev(pd);
-    finish_stream(entries, &mut ra, &mut oa[done_bytes..])?;
-    finish_stream(entries, &mut rb, &mut ob[done_bytes..])?;
-    finish_stream(entries, &mut rc, &mut oc[done_bytes..])?;
-    finish_stream(entries, &mut rd, &mut od[done_bytes..])?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn decode_into(
+    t: &mut HuffTable,
+    data: &[u8],
+    four: bool,
+    out: &mut [u8],
+) -> Result<()> {
+    // SAFETY: `out` 为有效可写切片。
+    unsafe { decode_into_ptr(t, data, four, out.as_mut_ptr(), out.len()) }
 }
 
 #[cfg(test)]
@@ -631,7 +726,7 @@ mod tests {
         let mut table = HuffTable::default();
         for n in [
             32, 33, 34, 35, 63, 64, 65, 127, 128, 129, 255, 256, 257, 258, 259, 260, 511, 512, 513,
-            1023, 1024, 1025, 4095, 4096, 4097,
+            1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097,
         ] {
             for seed in 1..=3 {
                 let mut state = seed * 0x123456789u64;
@@ -661,6 +756,24 @@ mod tests {
                 let mut output = vec![0; n];
                 decode_into(&mut table, &encoded[header + used..], sf != 0, &mut output).unwrap();
                 assert_eq!(output, data, "n={n} seed={seed}");
+                // 也强制验证 4x2 标量路径与默认（BMI2/4x1/4x2）路径位一致
+                if sf != 0 {
+                    table.ensure_pair_table();
+                    let (parts, seg) = stream_parts(&encoded[header + used..], n).unwrap();
+                    let mut out_sc = vec![0u8; n];
+                    unsafe {
+                        decode_4x2_scalar_ptr(
+                            &table.pair_entries,
+                            &table.entries,
+                            parts,
+                            seg,
+                            out_sc.as_mut_ptr(),
+                            n,
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(out_sc, data, "scalar 4x2 mismatch n={n} seed={seed}");
+                }
                 checked += 1;
             }
         }

@@ -92,6 +92,8 @@ pub(crate) fn normalize_into(cnt: &[u32], al: u32, probs: &mut [i32]) -> Option<
     }
     let mut used = 0i64;
     let size_u = size as u64;
+    let mut pos_idx = [0u16; 256];
+    let mut n_pos = 0usize;
     for i in 0..len {
         let c = cnt[i];
         if c > 0 {
@@ -104,25 +106,44 @@ pub(crate) fn normalize_into(cnt: &[u32], al: u32, probs: &mut [i32]) -> Option<
                 let p = ((c as u64 * size_u + (n >> 1)) / n).max(1) as i32;
                 probs[i] = p;
                 used += p as i64;
+                if n_pos < pos_idx.len() {
+                    pos_idx[n_pos] = i as u16;
+                    n_pos += 1;
+                }
             }
         }
     }
+    let use_compact = len <= pos_idx.len();
     if used < size {
-        // 凸离散资源分配（边际 KL 收益 c_i / (p_i + 0.5) 最大者优先 +1，纯整数交叉乘法无浮点无除法）。
+        // 凸离散资源分配（边际 KL 收益 c_i / (p_i + 0.5) 最大者优先 +1，仅遍历紧凑活跃正概率集合）。
         let mut rem = size - used;
         while rem > 0 {
             let mut best = usize::MAX;
             let mut best_c = 0u64;
             let mut best_denom = 1u64;
-            for i in 0..len {
-                let p = probs[i];
-                if p > 0 {
-                    let c = cnt[i] as u64;
+            if use_compact {
+                for &idx_u16 in &pos_idx[..n_pos] {
+                    let i = idx_u16 as usize;
+                    // SAFETY: `idx_u16 < len == cnt.len() == probs.len()`。
+                    let (p, c) = unsafe { (*probs.get_unchecked(i), *cnt.get_unchecked(i) as u64) };
                     let denom = (p as u64) * 2 + 1;
                     if best == usize::MAX || c * best_denom > best_c * denom {
                         best = i;
                         best_c = c;
                         best_denom = denom;
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let p = probs[i];
+                    if p > 0 {
+                        let c = cnt[i] as u64;
+                        let denom = (p as u64) * 2 + 1;
+                        if best == usize::MAX || c * best_denom > best_c * denom {
+                            best = i;
+                            best_c = c;
+                            best_denom = denom;
+                        }
                     }
                 }
             }
@@ -134,6 +155,10 @@ pub(crate) fn normalize_into(cnt: &[u32], al: u32, probs: &mut [i32]) -> Option<
                     }
                 }
                 probs[big] = 1;
+                if use_compact && n_pos < pos_idx.len() {
+                    pos_idx[n_pos] = big as u16;
+                    n_pos += 1;
+                }
                 continue;
             }
             probs[best] += 1;
@@ -146,15 +171,32 @@ pub(crate) fn normalize_into(cnt: &[u32], al: u32, probs: &mut [i32]) -> Option<
             let mut best = usize::MAX;
             let mut best_c = 0u64;
             let mut best_denom = 1u64;
-            for i in 0..len {
-                let p = probs[i];
-                if p >= 2 {
-                    let c = cnt[i] as u64;
-                    let denom = (p as u64) * 2 - 1;
-                    if best == usize::MAX || c * best_denom < best_c * denom {
-                        best = i;
-                        best_c = c;
-                        best_denom = denom;
+            if use_compact {
+                for &idx_u16 in &pos_idx[..n_pos] {
+                    let i = idx_u16 as usize;
+                    // SAFETY: `idx_u16 < len`。
+                    let p = unsafe { *probs.get_unchecked(i) };
+                    if p >= 2 {
+                        let c = unsafe { *cnt.get_unchecked(i) as u64 };
+                        let denom = (p as u64) * 2 - 1;
+                        if best == usize::MAX || c * best_denom < best_c * denom {
+                            best = i;
+                            best_c = c;
+                            best_denom = denom;
+                        }
+                    }
+                }
+            } else {
+                for i in 0..len {
+                    let p = probs[i];
+                    if p >= 2 {
+                        let c = cnt[i] as u64;
+                        let denom = (p as u64) * 2 - 1;
+                        if best == usize::MAX || c * best_denom < best_c * denom {
+                            best = i;
+                            best_c = c;
+                            best_denom = denom;
+                        }
                     }
                 }
             }

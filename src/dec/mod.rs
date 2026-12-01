@@ -7,9 +7,10 @@ use crate::huff::HuffTable;
 use crate::{Error, Result};
 
 use block::block;
+use seq::{BATCH_CAP, DecSeq};
 use tables::{SeqTables, TableSrc};
 
-pub(crate) use block::decompress_frame_into_slice;
+pub(crate) use block::decompress_frame_into_ptr;
 pub(crate) use tables::{LL_BASE, LL_DEFAULT, ML_BASE, ML_DEFAULT, OF_DEFAULT};
 
 pub(crate) const MAX_BLOCK: usize = 128 * 1024;
@@ -28,7 +29,7 @@ pub(crate) struct State {
     of_al: u32,
     ml_al: u32,
     tables: SeqTables,
-    seq_batch: [(u32, u32, u32); 64],
+    seq_batch: [DecSeq; BATCH_CAP],
     lits: Vec<u8>,
 }
 
@@ -48,7 +49,7 @@ impl State {
             of_al: 0,
             ml_al: 0,
             tables: SeqTables::new(),
-            seq_batch: [(0, 0, 0); 64],
+            seq_batch: [DecSeq::default(); BATCH_CAP],
             lits: Vec::new(),
         }
     }
