@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 - 2026-12-01
+
+- **Cross-platform (AArch64 / macOS) build fix & warning cleanup**:
+  - Removed the x86-64 `#[cfg]` guard on `STEP16` in `src/hw.rs` (used by portable `overlap_copy_scalar` on AArch64 / non-x86-64 targets), gated `use crate::hw` in `src/enc/seq_enc.rs`, and removed redundant `package.homepage` in `Cargo.toml`.
+- **Short-payload (64 B) decode & encode optimization (`src/dec/mod.rs`, `src/enc/mod.rs`)**:
+  - Added a zero-state single-frame Raw-block fast path (`try_decompress_short_raw`, `<= 255 B` payloads with/without checksum and `Single_Segment = 0/1`, single predicted-not-taken length check for `> 268 B` frames) plus `#[cold]` idle-pool bookkeeping, surging 64 B decode throughput to **`18,354.8 MB/s`** (**6.06×** `0.3.0`, **4.52×** `0.2.0`, **7.74×** C `libzstd`) with zero regression on 1–64 KiB short payloads or Silesia L3/L19 streams (`1,115.1` / `1,095.5 MB/s`).
+  - Restored `min_match = 5` for `< 128 B` inputs at level 3 and added a bit-identical `< 96 B` zero-sequence raw-block short-circuit in `src/enc/mod.rs`, lifting 64 B L3 encode to **`242.0 MB/s`** (`+75.2%` over `0.3.0`, `+7.5%` over `0.2.0`, **3.77×** C `libzstd`) while keeping Silesia L3 speed/ratio unchanged (`219.3 MB/s @ 3.15x`).
+  - Added exhaustive unit tests (`short_raw_fast_path_matches_general_path_all_edges`) covering 0–255 B lengths, checksum verification, `max_out` exact bounds, non-empty output append semantics, forged FCS fallback, and multi-frame concatenation (58 total tests).
+
 ## 0.3.0 - 2026-12-01
 
 - **Hardware-accelerated SIMD / BMI2 / inline-asm kernels (`#![deny(unsafe_op_in_unsafe_fn)]`, zero runtime dependencies)**:

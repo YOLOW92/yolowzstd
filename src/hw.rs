@@ -64,7 +64,6 @@ pub(crate) const OVERLAP_SHUF: [[u8; 16]; 16] = {
 };
 
 /// 最小 >= 16 的 `off` 倍数，保证 `dst + 16 - STEP16[off] >= dst - 14 >= dst - 16`（全已初始化且零重叠）。
-#[cfg(target_arch = "x86_64")]
 pub(crate) const STEP16: [usize; 16] = [
     0, 16, 16, 18, 16, 20, 18, 21, 16, 18, 20, 22, 24, 26, 28, 30,
 ];

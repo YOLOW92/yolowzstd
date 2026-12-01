@@ -120,15 +120,21 @@ impl Decompressor {
         self.mt_idle = 0;
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn tick_mt_idle_slow(&mut self) {
+        self.mt_idle = self.mt_idle.saturating_add(1);
+        if self.mt_idle >= 8 {
+            self.mt_states.clear();
+            self.mt_states.shrink_to_fit();
+            self.mt_idle = 0;
+        }
+    }
+
+    #[inline(always)]
     fn tick_mt_idle(&mut self) {
         if !self.mt_states.is_empty() {
-            self.mt_idle = self.mt_idle.saturating_add(1);
-            if self.mt_idle >= 8 {
-                self.mt_states.clear();
-                self.mt_states.shrink_to_fit();
-                self.mt_idle = 0;
-            }
+            self.tick_mt_idle_slow();
         }
     }
 
@@ -152,6 +158,7 @@ impl Decompressor {
     }
 
     /// 同 [`Self::decompress`]，但写入调用方的缓冲；出错时 `out` 里留着已解好的完整块（超限时按块截断）。
+    #[inline]
     pub fn decompress_into(
         &mut self,
         data: &[u8],
@@ -159,10 +166,14 @@ impl Decompressor {
         max_out: usize,
     ) -> Result<()> {
         self.tick_mt_idle();
+        if let Some(res) = try_decompress_short_raw(data, out, max_out) {
+            return res;
+        }
         decompress_with_state(&mut self.state, data, out, max_out)
     }
 
     /// 同 [`Self::decompress_into`]，并在多线程开启且输入含多个独立帧时并发解压各帧。
+    #[inline]
     pub fn decompress_into_with(
         &mut self,
         data: &[u8],
@@ -172,6 +183,9 @@ impl Decompressor {
     ) -> Result<()> {
         if opts.threads == 1 || data.len() < MAX_BLOCK {
             self.tick_mt_idle();
+            if let Some(res) = try_decompress_short_raw(data, out, max_out) {
+                return res;
+            }
             decompress_with_state(&mut self.state, data, out, max_out)
         } else {
             crate::mt::decompress_parallel(
@@ -206,17 +220,25 @@ std::thread_local! {
 }
 
 /// 同 [`decompress`]，但写入调用方的缓冲；出错时 `out` 里留着已解好的完整块（超限时按块截断）。
+#[inline]
 pub fn decompress_into(data: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<()> {
+    if let Some(res) = try_decompress_short_raw(data, out, max_out) {
+        return res;
+    }
     decompress_into_with(data, out, &DecompressOptions::default(), max_out)
 }
 
 /// 同 [`decompress_with`]，写入调用方缓冲 `out`。
+#[inline]
 pub fn decompress_into_with(
     data: &[u8],
     out: &mut Vec<u8>,
     opts: &DecompressOptions,
     max_out: usize,
 ) -> Result<()> {
+    if let Some(res) = try_decompress_short_raw(data, out, max_out) {
+        return res;
+    }
     DEC_TLS.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let dec = guard.get_or_insert_with(|| Box::new(Decompressor::new()));
@@ -226,6 +248,70 @@ pub fn decompress_into_with(
             dec.decompress_into_with(data, out, opts, max_out)
         }
     })
+}
+
+/// 单帧单 Raw 块短输入最大字节数：4B 魔数 + 2B 帧头 + 3B 块头 + 255B 有效载荷 + 4B 可选校验和。
+const SHORT_RAW_MAX: usize = 9 + 255 + 4;
+
+/// 单帧单 Raw 块短输入零状态直通快路径（<= 255 字节有效载荷，兼容含/不含校验和及 Single_Segment=0/1）。
+/// 对所有 > 268 B 输入仅执行一次预测不命中的无符号范围比较，完全不影响长流/压缩块路径。
+#[inline(always)]
+fn try_decompress_short_raw(data: &[u8], out: &mut Vec<u8>, max_out: usize) -> Option<Result<()>> {
+    if data.len().wrapping_sub(9) > SHORT_RAW_MAX - 9 {
+        return None;
+    }
+    let p = data.as_ptr();
+    // SAFETY: 已确认 `9 <= data.len() <= 268`，故 `[0..8)` 与 `[5..9)` 均严格位于切片界内。
+    let (w0, w1) = unsafe {
+        (
+            (p as *const u64).read_unaligned().to_le(),
+            (p.add(5) as *const u32).read_unaligned().to_le(),
+        )
+    };
+    if (w0 as u32) != 0xFD2F_B528 {
+        return None;
+    }
+    let fd = (w0 >> 32) as u8;
+    // 仅处理 FCS_flag=0、Reserved=0、Unused=0、DictID=0 的常见短帧（fd ∈ {0x00, 0x04, 0x20, 0x24}）。
+    if (fd & !0x24) != 0 {
+        return None;
+    }
+    let bh = w1 >> 8;
+    // Last_Block = 1 且 Block_Type = 0 (Raw)
+    if (bh & 7) != 1 {
+        return None;
+    }
+    let size = (bh >> 3) as usize;
+    let cksum_len = (fd & 0x04) as usize;
+    if data.len() != 9 + size + cksum_len {
+        return None;
+    }
+    // Single_Segment=1 时字节 5 为 1B 精确 Frame_Content_Size，必须与块长相等；
+    // Single_Segment=0 时字节 5 为 Window_Descriptor，window_size >= 1024 > 259 >= size。
+    if (fd & 0x20) != 0 && size != ((w0 >> 40) & 0xFF) as usize {
+        return None;
+    }
+    let old_len = out.len();
+    if old_len.saturating_add(size) > max_out {
+        return Some(Err(Error::TooLarge));
+    }
+    if out.capacity() - old_len < size {
+        out.reserve(size);
+    }
+    // SAFETY: `9 + size <= data.len()` 且 `out.capacity() >= old_len + size`，源/目标无重叠。
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.add(9), out.as_mut_ptr().add(old_len), size);
+        out.set_len(old_len + size);
+    }
+    if cksum_len != 0 {
+        // SAFETY: `data.len() == 9 + size + 4`，源切片与 4B 帧尾校验和均在切片界内。
+        let want = unsafe { (p.add(9 + size) as *const u32).read_unaligned().to_le() };
+        let got = crate::xxh::xxh64(unsafe { core::slice::from_raw_parts(p.add(9), size) }) as u32;
+        if got != want {
+            return Some(Err(Error::Corrupt("checksum mismatch")));
+        }
+    }
+    Some(Ok(()))
 }
 
 pub(crate) fn decompress_with_state(
@@ -437,4 +523,89 @@ pub(super) fn push(out: &mut Vec<u8>, b: &[u8], max_out: usize) -> Result<()> {
     }
     out.extend_from_slice(b);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_raw_frame(payload: &[u8], single_segment: bool, checksum: bool) -> Vec<u8> {
+        let mut f = Vec::with_capacity(13 + payload.len());
+        f.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        let fd = (if single_segment { 0x20 } else { 0x00 }) | (if checksum { 0x04 } else { 0x00 });
+        f.push(fd);
+        if single_segment {
+            f.push(payload.len() as u8);
+        } else {
+            f.push(0x00); // Window_Descriptor = 1024 B
+        }
+        let bh = ((payload.len() as u32) << 3) | 1;
+        f.extend_from_slice(&bh.to_le_bytes()[..3]);
+        f.extend_from_slice(payload);
+        if checksum {
+            let ck = crate::xxh::xxh64(payload) as u32;
+            f.extend_from_slice(&ck.to_le_bytes());
+        }
+        f
+    }
+
+    #[test]
+    fn short_raw_fast_path_matches_general_path_all_edges() {
+        let mut dec = Decompressor::new();
+        for &len in &[0usize, 1, 7, 64, 128, 255] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(73) ^ 0x3C) as u8)
+                .collect();
+            for single in [false, true] {
+                for ck in [false, true] {
+                    let frame = build_raw_frame(&payload, single, ck);
+                    let mut out = Vec::new();
+                    dec.decompress_into(&frame, &mut out, len).unwrap();
+                    assert_eq!(out, payload, "len={len} single={single} ck={ck}");
+
+                    // 自由函数直通路径 & 非空前缀追加语义
+                    let mut appended = vec![0xAA, 0xBB];
+                    decompress_into(&frame, &mut appended, len + 2).unwrap();
+                    assert_eq!(&appended[..2], &[0xAA, 0xBB]);
+                    assert_eq!(&appended[2..], payload.as_slice());
+
+                    // max_out 精确越界 1 字节必须返回 TooLarge 且不改动 out
+                    if len > 0 {
+                        let mut capped = vec![0xEE];
+                        let err = dec.decompress_into(&frame, &mut capped, len).unwrap_err();
+                        assert_eq!(err, Error::TooLarge);
+                        assert_eq!(capped, vec![0xEE]);
+                    }
+
+                    // 损坏校验和必须报错
+                    if ck {
+                        let mut bad = frame.clone();
+                        *bad.last_mut().unwrap() ^= 1;
+                        let mut out_bad = Vec::new();
+                        let err = dec
+                            .decompress_into(&bad, &mut out_bad, len + 16)
+                            .unwrap_err();
+                        assert_eq!(err, Error::Corrupt("checksum mismatch"));
+                    }
+
+                    // 多帧拼接自动回退到通用路径并完整解码
+                    let mut two = frame.clone();
+                    two.extend_from_slice(&frame);
+                    let mut out2 = Vec::new();
+                    dec.decompress_into(&two, &mut out2, len * 2).unwrap();
+                    assert_eq!(out2.len(), len * 2);
+                    assert_eq!(&out2[..len], payload.as_slice());
+                    assert_eq!(&out2[len..], payload.as_slice());
+                }
+            }
+        }
+
+        // Single_Segment=1 且 FCS != block size 必须回退并报 Corrupt
+        let mut bad_fcs = build_raw_frame(&[1, 2, 3, 4], true, false);
+        bad_fcs[5] = 5;
+        assert!(matches!(
+            dec.decompress(&bad_fcs, 64),
+            Err(Error::Corrupt(_))
+        ));
+    }
 }

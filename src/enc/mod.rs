@@ -329,6 +329,9 @@ impl EncCore {
         let mut row_cfg = None;
         let mut opt_cfg = None;
         let mut fast_cfg = FastCfg::for_level(level);
+        if level == 3 && data.len() < 128 {
+            fast_cfg.min_match = 5;
+        }
         let mut chain_cfg = None;
         if let Some(ref b) = budget {
             if level < 5 {
@@ -474,6 +477,12 @@ impl EncCore {
             } else {
                 start
             };
+            if self.seqs.is_empty() && (5..96).contains(&blk.len()) {
+                rep = saved_rep;
+                raw_block(out, blk, last);
+                start = end;
+                continue;
+            }
             self.lits.extend_from_slice(&data[anchor..end]);
 
             // 零拷贝原位直写 `out`：先占位 3 字节块头，压缩净赚则回填块头，否则截断退回 Raw 块。

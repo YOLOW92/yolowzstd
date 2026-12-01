@@ -3,6 +3,7 @@ use crate::dec::{LL_BASE, LL_DEFAULT, ML_BASE, ML_DEFAULT, OF_DEFAULT};
 use crate::entropy::{log2_fp8, normalize_into, opt_fse_al, write_dist_into};
 #[cfg(test)]
 use crate::fse;
+#[cfg(target_arch = "x86_64")]
 use crate::hw;
 
 /// 无自有缓冲的流式位累加器，直接写入调用方 `&mut Vec<u8>`。

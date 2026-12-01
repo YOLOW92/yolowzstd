@@ -1,12 +1,11 @@
 [package]
 name = "yolowzstd"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Pure-Rust, hardware-accelerated Zstandard (RFC 8878) codec — zero runtime dependencies, runtime AVX2/BMI2/NEON dispatch with scalar fallbacks."
 license = "MIT"
 repository = "https://github.com/YOLOW92/yolowzstd"
-homepage = "https://github.com/YOLOW92/yolowzstd"
 documentation = "https://docs.rs/yolowzstd"
 readme = "README.md"
 keywords = ["zstd", "zstandard", "compression", "decompression", "pure-rust"]
