@@ -14,6 +14,10 @@
 
 </div>
 
+<p align="center">
+  <img src="docs/figures/hero-zstd-bench.svg" alt="yolowzstd 0.3.1 Pure-Rust Zstandard Benchmark" width="100%">
+</p>
+
 Most compression libraries either wrap C `libzstd` through FFI, ship single-threaded decoders that stall on small messages, or hardcode oversized lookup tables that thrash CPU L1/L2 caches under concurrency. **`yolowzstd`** is built from first principles in pure Rust (`std` only, `edition = "2024"`, MSRV `1.89`):
 
 - **Zero dependencies & audited hardware acceleration**: pure `std` supply chain (no C toolchain required), audited `unsafe` confined to SIMD/BMI2/hot-loop internals under `#![deny(unsafe_op_in_unsafe_fn)]`, runtime x86-64 AVX2 / BMI1 / BMI2 feature detection (with baseline compile-time x86-64 SSE2 and AArch64 NEON paths), bit-exact portable scalar fallbacks, and Linux `PROT_NONE` guard-page zero-overread tests.
@@ -72,6 +76,10 @@ fn main() -> Result<(), yolowzstd::Error> {
 
 ## Architecture & Capabilities
 
+<p align="center">
+  <img src="docs/figures/architecture.svg" alt="yolowzstd 0.3.1 5-Stage Architecture" width="100%">
+</p>
+
 - **RFC 8878 Decoder (`src/dec/`, no dictionary support)**:
   - Multi-frame & skippable-frame streams, Raw / RLE / Compressed blocks (returns `Error::Unsupported` on frames requiring a dictionary), zero-zeroing direct output writes into reserved capacity.
   - Predefined, RLE, Custom, and Repeat FSE sequence tables with SWAR-packed `SCell` metadata, branchless BMI2 (`_bzhi_u64`/`shlx`/`shrx`) 64-sequence batch decoding, and unified 32 B AVX2 `vmovdqu` + `vpshufb` short-offset execution gated on AVX2+BMI2 (x86-64 CPUs without AVX2+BMI2 use the scalar fallback, `src/dec/seq.rs`).
@@ -94,6 +102,10 @@ Measured on **Intel Core i7-10700 @ 2.90 GHz** (8 cores / 16 threads, 15 GiB RAM
 
 ### 1. Multi-Core Throughput (`auto` / `8t` / `16t`, whole-machine, Silesia 211.9 MB, `v0.3.0`)
 
+<p align="center">
+  <img src="docs/figures/multicore-bench.svg" alt="yolowzstd Multi-Core Encode & Parallel Multi-Frame Decode Benchmark" width="100%">
+</p>
+
 Higher is better for speed (`MB/s ↑`) and ratio (`↑`).
 
 | Level | `yolowzstd` auto Encode | `yolowzstd` 8t / 16t Encode | `yolowzstd` Ratio | `c_libzstd` 8t / 16t Encode | `c_libzstd` Ratio | `yolowzstd` Parallel Decode (`auto` / `16t`) | `c_libzstd` Decode (1t) |
@@ -105,6 +117,10 @@ Higher is better for speed (`MB/s ↑`) and ratio (`↑`).
 > In this multi-core benchmark, `c_libzstd` decodes the concatenated multi-frame stream sequentially on 1 thread via `zstd::bulk::Decompressor`, whereas `yolowzstd` pre-scans block headers to locate frame boundaries and decodes independent frames in parallel with zero-zeroing direct writes whenever an input has `>= 2` frames declaring validated `Frame_Content_Size` (falling back cleanly to single-thread otherwise).
 
 ### 2. Short Payloads (`dickens` prefixes, single-core pinned `taskset -c 4`, `MB/s ↑`, `v0.3.1`)
+
+<p align="center">
+  <img src="docs/figures/singlecore-short-bench.svg" alt="yolowzstd 64 B Short Payloads & Single-Core Silesia L3 Benchmark" width="100%">
+</p>
 
 | Payload Size | `yolowzstd` Dec | `c_libzstd` Dec | `rust-zstd` Dec | `structured-zstd` Dec | `yolowzstd` Enc (L3) | `c_libzstd` Enc (L3) | `rust-zstd` Enc (L3) | `structured-zstd` Enc (L3) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

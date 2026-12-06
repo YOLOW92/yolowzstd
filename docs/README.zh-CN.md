@@ -14,6 +14,10 @@
 
 </div>
 
+<p align="center">
+  <img src="figures/hero-zstd-bench.svg" alt="yolowzstd 0.3.1 纯 Rust Zstandard 基准评测总览" width="100%">
+</p>
+
 大多数压缩库要么通过 FFI 包装 C 版 `libzstd`，要么只提供单线程解码器在小包场景卡在上下文清零上，要么分配超大哈希表在并发时把 L1/L2 缓存踩穿。**`yolowzstd`** 从协议本质、跨学科算法与现代 CPU 微架构出发，以纯 Rust（仅 `std`，`edition = "2024"`，MSRV `1.89`）构建：
 
 - **零依赖与受审计硬件加速**：纯 `std` 供应链（无第三方运行时依赖、无需 C 工具链）；在 `#![deny(unsafe_op_in_unsafe_fn)]` 约束下将受审计的 `unsafe` 限定于 SIMD/BMI2 与热点循环内部，运行时动态探测 x86-64 AVX2 / BMI1 / BMI2（x86-64 SSE2 与 AArch64 NEON 按目标架构基线编译期启用），提供位一致可移植标量回退，并附带 Linux `PROT_NONE` 护卫页防越界读测试。
@@ -72,6 +76,10 @@ fn main() -> Result<(), yolowzstd::Error> {
 
 ## 架构与核心算法
 
+<p align="center">
+  <img src="figures/architecture.svg" alt="yolowzstd 0.3.1 五阶段架构图" width="100%">
+</p>
+
 - **RFC 8878 解码器（`src/dec/`，无字典支持）**：
   - 支持多帧、跳过帧、Raw / RLE / Compressed 块（含字典帧明确返回 `Error::Unsupported`），输出缓冲采用零清零指针直写。
   - 完整支持 Predefined / RLE / Custom / Repeat FSE 序列表，采用 SWAR 打包 `SCell` 元数据、无分支 BMI2（`_bzhi_u64`/`shlx`/`shrx`）64 序列批解码，以及由 AVX2+BMI2 门控的统一 32 B AVX2 `vmovdqu` + `vpshufb` 短偏移执行内核（不支持 AVX2+BMI2 的 x86-64 CPU 走标量回退，`src/dec/seq.rs`）。
@@ -94,6 +102,10 @@ fn main() -> Result<(), yolowzstd::Error> {
 
 ### 1. 全机多核吞吐（`auto` / `8t` / `16t`，不绑核，Silesia 211.9 MB，`v0.3.0`）
 
+<p align="center">
+  <img src="figures/multicore-bench.svg" alt="yolowzstd 多核编码与多帧并行解码基准评测" width="100%">
+</p>
+
 速度（`MB/s ↑`）和压缩率（`↑`）均越高越好。
 
 | 等级 | `yolowzstd` auto 编码 | `yolowzstd` 8t / 16t 编码 | `yolowzstd` 压缩率 | `c_libzstd` 8t / 16t 编码 | `c_libzstd` 压缩率 | `yolowzstd` 并发解码 (`auto` / `16t`) | `c_libzstd` 解码 (1t) |
@@ -105,6 +117,10 @@ fn main() -> Result<(), yolowzstd::Error> {
 > 说明：本多核对比中，`c_libzstd` 通过单线程 `zstd::bulk::Decompressor`（1 线程）顺序解压串联多帧流；`yolowzstd` 多核压缩写出完全兼容 RFC 8878 的串联多帧，当输入包含 `>= 2` 个独立帧且均声明了通过块边界预校验的 `Frame_Content_Size` 时，经块头预扫描定位帧边界并以零清零直写方式在帧级并发解压（否则安全回退单线程）。
 
 ### 2. 短载荷延迟吞吐（`dickens` 前缀，单核 `taskset -c 4`，`MB/s ↑`，`v0.3.1`）
+
+<p align="center">
+  <img src="figures/singlecore-short-bench.svg" alt="yolowzstd 64 B 短载荷与单核 Silesia L3 基准评测" width="100%">
+</p>
 
 | 载荷大小 | `yolowzstd` 解码 | `c_libzstd` 解码 | `rust-zstd` 解码 | `structured-zstd` 解码 | `yolowzstd` L3 编码 | `c_libzstd` L3 编码 | `rust-zstd` L3 编码 | `structured-zstd` L3 编码 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 370" width="100%" role="img">
+  <defs>
+    <linearGradient id="headerGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="60%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#312e81"/>
+    </linearGradient>
+    <linearGradient id="primaryGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4338ca"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0369a1"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.05"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#4f46e5"/>
+    </marker>
+  </defs>
+  <style>
+    .title { font: 700 18.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #ffffff; letter-spacing: -0.2px; }
+    .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #cbd5e1; }
+    .panel-title { font: 700 14.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .panel-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .sec-title { font: 700 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; letter-spacing: 0.25px; }
+    .label { font: 500 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .label-hi { font: 700 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .val { font: 500 11px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #475569; }
+    .val-hi { font: 700 11.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #4f46e5; }
+    .val-teal { font: 700 11.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #0d9488; }
+    .val-blue { font: 700 11.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #0284c7; }
+    .kpi-num { font: 800 22px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; letter-spacing: -0.5px; }
+    .kpi-title { font: 700 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .kpi-sub { font: 400 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .badge { font: 700 10.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+    .pill-txt { font: 700 10px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+    .code { font: 600 11.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #0f172a; }
+    .note { font: 400 10.2px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .mini-mono { font: 500 10.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #475569; }
+    .mini-mono-hi { font: 700 10.5px ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; fill: #0f172a; }
+  </style>
+  <rect width="1040" height="370" rx="14" fill="#f8fafc" stroke="#e2e8f0"/>
+  <rect x="0" y="0" width="1040" height="68" rx="14" fill="url(#headerGrad)"/>
+  <rect x="0" y="54" width="1040" height="14" fill="url(#headerGrad)"/>
+  <text x="26" y="30" class="title">yolowzstd 0.3.1 Architecture — Pure-Rust RFC 8878 Zstandard Engine</text>
+  <text x="26" y="50" class="subtitle">Zero runtime dependencies (std only) · 6-tier LZ77/Optimal encoder, 13-GPR BMI2/AVX2 decoder &amp; persistent pool</text>
+  <rect x="887" y="19" width="131" height="28" rx="14" fill="#1e1b4b" stroke="#6366f1" stroke-width="1"/>
+  <text x="952.5" y="37" text-anchor="middle" class="badge" fill="#e0e7ff">Rust 2024 · MIT</text>
+  <rect x="20.0" y="86" width="188.8" height="194" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <rect x="20.0" y="86" width="188.8" height="48" rx="10" fill="#eef2ff"/>
+  <rect x="20.0" y="124" width="188.8" height="10" fill="#eef2ff"/>
+  <text x="32.0" y="107" class="label-hi" fill="#4f46e5">1. Frame &amp; Safety</text>
+  <text x="32.0" y="124" class="kpi-sub">RFC 8878 &amp; DoS Bounds</text>
+  <circle cx="32.0" cy="150.5" r="2.4" fill="#4f46e5"/>
+  <text x="39.0" y="154.0" class="note">Multi-frame &amp; skippable</text>
+  <circle cx="32.0" cy="174.5" r="2.4" fill="#4f46e5"/>
+  <text x="39.0" y="178.0" class="note">64 B 2× XXH64 checksum</text>
+  <circle cx="32.0" cy="198.5" r="2.4" fill="#4f46e5"/>
+  <text x="39.0" y="202.0" class="note">Bounded 1t reserve &amp; FCS</text>
+  <circle cx="32.0" cy="222.5" r="2.4" fill="#4f46e5"/>
+  <text x="39.0" y="226.0" class="note">MT block-bound FCS scan</text>
+  <circle cx="32.0" cy="246.5" r="2.4" fill="#4f46e5"/>
+  <text x="39.0" y="250.0" class="note" style="font-size:9.8px">deny(unsafe_op_in_unsafe_fn)</text>
+  <line x1="210.8" y1="183.0" x2="220.8" y2="183.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="222.8" y="86" width="188.8" height="194" rx="10" fill="#ffffff" stroke="#bae6fd" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <rect x="222.8" y="86" width="188.8" height="48" rx="10" fill="#f0f9ff"/>
+  <rect x="222.8" y="124" width="188.8" height="10" fill="#f0f9ff"/>
+  <text x="234.8" y="107" class="label-hi" fill="#0284c7">2. Entropy Engine</text>
+  <text x="234.8" y="124" class="kpi-sub">huff_bmi2.rs &amp; entropy.rs</text>
+  <circle cx="234.8" cy="150.5" r="2.4" fill="#0284c7"/>
+  <text x="241.8" y="154.0" class="note">13-GPR BMI2 4-way Huff asm</text>
+  <circle cx="234.8" cy="174.5" r="2.4" fill="#0284c7"/>
+  <text x="241.8" y="178.0" class="note">4-lookup/load FSE decode</text>
+  <circle cx="234.8" cy="198.5" r="2.4" fill="#0284c7"/>
+  <text x="241.8" y="202.0" class="note">Branchless dual-table read</text>
+  <circle cx="234.8" cy="222.5" r="2.4" fill="#0284c7"/>
+  <text x="241.8" y="226.0" class="note">MDL / min-KL KKT FSE norm</text>
+  <circle cx="234.8" cy="246.5" r="2.4" fill="#0284c7"/>
+  <text x="241.8" y="250.0" class="note">O(n) Kraft Huff &amp; BMI2 emit</text>
+  <line x1="413.6" y1="183.0" x2="423.6" y2="183.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="425.6" y="86" width="188.8" height="194" rx="10" fill="#ffffff" stroke="#99f6e4" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <rect x="425.6" y="86" width="188.8" height="48" rx="10" fill="#f0fdfa"/>
+  <rect x="425.6" y="124" width="188.8" height="10" fill="#f0fdfa"/>
+  <text x="437.6" y="107" class="label-hi" fill="#0d9488">3. Sequence &amp; LZ77</text>
+  <text x="437.6" y="124" class="kpi-sub">dec/seq.rs · lz/ · row.rs</text>
+  <circle cx="437.6" cy="150.5" r="2.4" fill="#0d9488"/>
+  <text x="444.6" y="154.0" class="note">SWAR + BMI2 batch seq dec</text>
+  <circle cx="437.6" cy="174.5" r="2.4" fill="#0d9488"/>
+  <text x="444.6" y="178.0" class="note">32 B AVX2 + vpshufb copy</text>
+  <circle cx="437.6" cy="198.5" r="2.4" fill="#0d9488"/>
+  <text x="444.6" y="202.0" class="note">6 tiers L1–22 (Fast/Row/BT4)</text>
+  <circle cx="437.6" cy="222.5" r="2.4" fill="#0d9488"/>
+  <text x="444.6" y="226.0" class="note">Generational hash epochs</text>
+  <circle cx="437.6" cy="246.5" r="2.4" fill="#0d9488"/>
+  <text x="444.6" y="250.0" class="note">&gt; 4 GiB Chain&lt;usize&gt; fallback</text>
+  <line x1="616.4" y1="183.0" x2="626.4" y2="183.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="628.4" y="86" width="188.8" height="194" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <rect x="628.4" y="86" width="188.8" height="48" rx="10" fill="#ecfdf5"/>
+  <rect x="628.4" y="124" width="188.8" height="10" fill="#ecfdf5"/>
+  <text x="640.4" y="107" class="label-hi" fill="#059669">4. Optimal Parser</text>
+  <text x="640.4" y="124" class="kpi-sub">opt/bt.rs · stats.rs · mod.rs</text>
+  <circle cx="640.4" cy="150.5" r="2.4" fill="#059669"/>
+  <text x="647.4" y="154.0" class="note">L16–22 exact BT4 suffix tree</text>
+  <circle cx="640.4" cy="174.5" r="2.4" fill="#059669"/>
+  <text x="647.4" y="178.0" class="note">PREFETCHT0 child prefetch</text>
+  <circle cx="640.4" cy="198.5" r="2.4" fill="#059669"/>
+  <text x="647.4" y="202.0" class="note">L1d dp_cost SoA (18.0 KiB)</text>
+  <circle cx="640.4" cy="222.5" r="2.4" fill="#059669"/>
+  <text x="647.4" y="226.0" class="note">3-state repcode &amp; Pareto DP</text>
+  <circle cx="640.4" cy="246.5" r="2.4" fill="#059669"/>
+  <text x="647.4" y="250.0" class="note">Q3 entropy lit/seq cost model</text>
+  <line x1="819.2" y1="183.0" x2="829.2" y2="183.0" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="831.2" y="86" width="188.8" height="194" rx="10" fill="#ffffff" stroke="#fde68a" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <rect x="831.2" y="86" width="188.8" height="48" rx="10" fill="#fffbeb"/>
+  <rect x="831.2" y="124" width="188.8" height="10" fill="#fffbeb"/>
+  <text x="843.2" y="107" class="label-hi" fill="#d97706">5. Multi-Core Pool</text>
+  <text x="843.2" y="124" class="kpi-sub">pool.rs &amp; mt.rs (Zero-Dep)</text>
+  <circle cx="843.2" cy="150.5" r="2.4" fill="#d97706"/>
+  <text x="850.2" y="154.0" class="note">Zero-dep 64 B-aligned pool</text>
+  <circle cx="843.2" cy="174.5" r="2.4" fill="#d97706"/>
+  <text x="850.2" y="178.0" class="note">Ski-rental spin-then-park</text>
+  <circle cx="843.2" cy="198.5" r="2.4" fill="#d97706"/>
+  <text x="850.2" y="202.0" class="note">std::thread::scope fallback</text>
+  <circle cx="843.2" cy="222.5" r="2.4" fill="#d97706"/>
+  <text x="850.2" y="226.0" class="note">Valid concat Zstd frames</text>
+  <circle cx="843.2" cy="246.5" r="2.4" fill="#d97706"/>
+  <text x="850.2" y="250.0" class="note">Zero-zeroing parallel dec</text>
+  <rect x="20" y="296" width="1000" height="56" rx="10" fill="#ffffff" stroke="#e2e8f0" filter="url(#cardShadow)"/>
+  <text x="38" y="319" class="label-hi">Unified API:</text>
+  <text x="122" y="319" class="code">compress · decompress · Compressor · Decompressor · with_threads(0)</text>
+  <text x="38" y="339" class="panel-sub">Runtime AVX2/BMI1/BMI2 dispatch · SSE2 &amp; AArch64 NEON baselines · Scalar fallback · Linux PROT_NONE tests · #![deny(unsafe_op_in_unsafe_fn)]</text>
+</svg>
